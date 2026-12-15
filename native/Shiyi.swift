@@ -12,6 +12,12 @@ import Vision
 import ApplicationServices
 
 let DAEMON = URL(string: ProcessInfo.processInfo.environment["SHIYI_URL"] ?? "http://127.0.0.1:7801")!
+let TOKEN: String = {
+    if let env = ProcessInfo.processInfo.environment["SHIYI_TOKEN"], !env.isEmpty { return env }
+    let home = ProcessInfo.processInfo.environment["SHIYI_HOME"] ?? (NSHomeDirectory() as NSString).appendingPathComponent(".shiyi")
+    let path = (home as NSString).appendingPathComponent("token")
+    return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+}()
 
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -88,7 +94,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         panel.setFrame(NSRect(x: right - Double(size.width), y: bottom, width: size.width, height: size.height), display: true)
     }
 
-    /// 鼠标不在桌宠/气泡/面板上时，让点击穿透到下面的应用（比如微信的「发送」按钮）。
+    /// 鼠标不在桌宠、气泡或面板上时，让点击穿透到下面的应用。
     func updatePassThrough() {
         if dragging { panel.ignoresMouseEvents = false; return }
         let m = NSEvent.mouseLocation, f = panel.frame
@@ -209,6 +215,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         var req = URLRequest(url: DAEMON.appendingPathComponent(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
+        if !TOKEN.isEmpty { req.setValue(TOKEN, forHTTPHeaderField: "X-Shiyi-Token") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         URLSession.shared.dataTask(with: req).resume()
     }

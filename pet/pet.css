@@ -150,7 +150,7 @@ button.dot:hover { background: var(--amber-soft); }
 .src-detail summary { list-style: none; cursor: pointer; display: inline-block; }
 .src-detail summary::-webkit-details-marker { display: none; }
 .src-tag { font-size: 10.5px; border-radius: 5px; padding: 0 6px; }
-.src-tag.wechat { background: #e3f1e8; color: #2f7a4f; } .src-tag.manual { background: var(--blue-soft); color: var(--blue); }
+.src-tag.suggestion { background: #e3f1e8; color: #2f7a4f; } .src-tag.manual { background: var(--blue-soft); color: var(--blue); }
 .rules li { position: relative; }
 .rules li.is-off b { color: var(--ink-3); text-decoration: line-through; font-weight: 500; }
 .row-actions { display: flex; gap: 12px; margin-top: 2px; }

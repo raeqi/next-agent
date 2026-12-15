@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 native/build/Shiyi.app（拾遗桌宠 + 微信眼睛）。需要 Xcode Command Line Tools。
+# 构建 native/build/Shiyi.app（拾遗桌宠 + 屏幕观察）。需要 Xcode Command Line Tools。
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP="${SHIYI_BUILD_APP:-$ROOT/native/build/Shiyi.app}"

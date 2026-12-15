@@ -1,6 +1,6 @@
 // 没有 key 时后台能起来，并靠剧本给出一条建议和一份任务结果。
 import { spawn } from 'node:child_process'
-import { mkdtempSync, rmSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
@@ -16,9 +16,11 @@ child.stdout.on('data', d => { log += d })
 child.stderr.on('data', d => { log += d })
 
 const base = `http://127.0.0.1:${port}`
-const post = (path, body) => fetch(base + path, { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) })
+const token = () => readFileSync(join(dir, 'token'), 'utf8').trim()
+const headers = extra => ({ 'x-shiyi-token': token(), ...extra })
+const post = (path, body) => fetch(base + path, { method: 'POST', headers: headers({ 'content-type': 'application/json' }), body: JSON.stringify(body) })
 async function snapshot() {
-  const res = await fetch(base + '/events')
+  const res = await fetch(base + '/events', { headers: headers() })
   const reader = res.body.getReader()
   let buf = ''
   while (!buf.includes('\n\n')) {
@@ -36,7 +38,7 @@ async function until(pred, label) {
     if (pred(last)) return last
     await new Promise(r => setTimeout(r, 100))
   }
-  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), commitments: last?.commitments }, null, 1)}\n${log.slice(-800)}`)
+  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), tasks: last?.tasks }, null, 1)}\n${log.slice(-800)}`)
 }
 function obs(lines) {
   return {
@@ -78,9 +80,9 @@ try {
   assert.equal(card.status, 'suggested')
 
   await post('/action', { type: 'add-task', text: '整理给王总的竞品对比结论，定价仍待补' })
-  const done = await until(s => s.commitments.some(c => c.status === 'completed' && /竞品/.test(c.progress || '')), '任务没有写出结果')
-  const task = done.commitments.find(c => c.status === 'completed')
-  const file = await fetch(base + '/file?path=' + encodeURIComponent(task.resultFiles[0]))
+  const done = await until(s => s.tasks.some(c => c.status === 'completed' && /竞品/.test(c.progress || '')), '任务没有写出结果')
+  const task = done.tasks.find(c => c.status === 'completed')
+  const file = await fetch(base + '/file?path=' + encodeURIComponent(task.resultFiles[0]), { headers: headers() })
   const body = await file.text()
   assert.equal(file.status, 200)
   assert.match(body, /竞品|定价/)

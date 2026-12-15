@@ -1,11 +1,13 @@
 // 桌宠页面：跑在 拾遗.app 的透明置顶窗口里（也可以直接用浏览器打开调试）。
 // 数据全部来自 daemon 的 /events 快照；操作发 /action。
 import { opportunityActions, isComplete } from './action-policy.mjs'
-import { h, mdBlocks, renderBlocks } from '/lib/util.js'
+import { h, mdBlocks, renderBlocks } from './util.js'
 
 const native = window.webkit?.messageHandlers?.shiyi
 const post = msg => native?.postMessage(msg)
-const act = a => fetch('/action', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(a) }).then(async r => { if (!r.ok) say(await r.text(), 6000, 'warn') })
+const token = document.querySelector('meta[name="shiyi-token"]')?.content ?? ''
+const authHeaders = (extra = {}) => ({ 'x-shiyi-token': token, ...extra })
+const act = a => fetch('/action', { method: 'POST', headers: authHeaders({ 'content-type': 'application/json' }), body: JSON.stringify(a) }).then(async r => { if (!r.ok) say(await r.text(), 6000, 'warn') })
 
 let S = null            // 最新快照
 let view = new URLSearchParams(location.search).get('view')   // null | 'cards' | 'insight' | 'book' | 'today' | {doc}（?view= 用于调试截图）
@@ -61,21 +63,44 @@ addEventListener('mouseup', () => {
   view = view ? null : (S?.cards.length ? 'cards' : 'today'); render()
 })
 
-/* ── 连接 daemon ── */
-function connect() {
-  const es = new EventSource('/events')
-  es.onmessage = e => {
-    const prev = S
-    S = JSON.parse(e.data)
-    if (bubble.text === '连不上拾遗后台，正在重试…') bubble = { text: '', until: 0, tone: '' }
-    const w = JSON.stringify(S.watch)
-    if (w !== lastWatch) { lastWatch = w; post({ watch: S.watch }) }
-    if (S.nod !== lastNod) { if (lastNod >= 0 && S.nodText) { nod(); say(S.nodText, 4000, 'quiet') } lastNod = S.nod }
-    if (S.demo && !demoSaid) { demoSaid = true; say(S.demoNotice, 9000, 'warn') }
-    if (prev && S.cards.length > prev.cards.length && !view) say(S.cards[0].title, 0, 'call')
-    if (!editing) render()
-  }
-  es.onerror = () => { es.close(); S = null; say('连不上拾遗后台，正在重试…', 0, 'quiet'); setTimeout(connect, 3000) }
+/* ── 连接 daemon。用 fetch 才能带上本机令牌，EventSource 不能加请求头。 ── */
+function applySnapshot(data) {
+  const prev = S
+  S = data
+  if (bubble.text === '连不上拾遗后台，正在重试…') bubble = { text: '', until: 0, tone: '' }
+  const w = JSON.stringify(S.watch)
+  if (w !== lastWatch) { lastWatch = w; post({ watch: S.watch }) }
+  if (S.nod !== lastNod) { if (lastNod >= 0 && S.nodText) { nod(); say(S.nodText, 4000, 'quiet') } lastNod = S.nod }
+  if (S.demo && !demoSaid) { demoSaid = true; say(S.demoNotice, 9000, 'warn') }
+  if (prev && S.cards.length > prev.cards.length && !view) say(S.cards[0].title, 0, 'call')
+  if (!editing) render()
+}
+async function connect() {
+  let retry = true
+  try {
+    const res = await fetch('/events', { headers: authHeaders() })
+    if (!res.ok || !res.body) throw new Error(String(res.status))
+    const reader = res.body.getReader()
+    const dec = new TextDecoder()
+    let buf = ''
+    while (true) {
+      const { value, done } = await reader.read()
+      if (done) break
+      buf += dec.decode(value, { stream: true })
+      let cut
+      while ((cut = buf.indexOf('\n\n')) >= 0) {
+        const block = buf.slice(0, cut)
+        buf = buf.slice(cut + 2)
+        if (block.startsWith(':')) continue
+        const line = block.split('\n').find(l => l.startsWith('data: '))
+        if (line) applySnapshot(JSON.parse(line.slice(6)))
+      }
+    }
+  } catch { /* 断线后重连 */ }
+  if (!retry) return
+  S = null
+  say('连不上拾遗后台，正在重试…', 0, 'quiet')
+  setTimeout(connect, 3000)
 }
 connect()
 
@@ -94,7 +119,7 @@ function render() {
   // 气泡：权限提示 > 正在干活 > 临时话
   let text = '', tone = ''
   if (!S.screenAccess) { text = '我需要「屏幕录制」权限才能观察应用。点这里打开设置，勾选 Shiyi，然后重开我。'; tone = 'warn' }
-  else if (S.working && S.lastTool) { text = `正在起草…${S.lastTool}`; tone = 'quiet' }
+  else if (S.working && S.lastTool) { text = `正在处理…${S.lastTool}`; tone = 'quiet' }
   else if (Date.now() < bubble.until) { text = bubble.text; tone = bubble.tone }
   bubbleEl.className = `bubble ${text ? 'is-on' : ''} ${tone}`
   bubbleEl.textContent = text
@@ -119,7 +144,6 @@ function render() {
   sizeTo()
 }
 const open = v => { view = view === v ? null : v; render() }
-const short = s => s.length > 8 ? s.slice(0, 8) + '…' : s
 
 function head() {
   const title = typeof view === 'object' ? view.doc.split('/').pop() : { cards: '任务与建议', insight: '它看到了什么', book: '我的工作方式', today: '在帮你盯的事', settings: '设置' }[view]
@@ -141,8 +165,8 @@ function body() {
 
 /* ── 卡片 ── */
 function cardView(c) {
-  const task = c.commitmentId ? S.commitments.find(t => t.id === c.commitmentId) : null
-  if (c.kind === 'task-result' || (task?.source === 'manual' && task.progress)) {
+  const task = c.taskId ? S.tasks.find(t => t.id === c.taskId) : null
+  if (c.kind === 'task-result' || task?.progress) {
     const status = task?.status || c.status
     const complete = ['completed', 'done'].includes(status)
     return h('div', { class: 'card' },
@@ -150,7 +174,7 @@ function cardView(c) {
       h('div', { class: 'title' }, c.title), h('p', {}, task?.progress || c.message),
       h('small', {}, task?.verification || c.verification || ''),
       h('div', { class: 'actions' }, (task?.resultFiles || c.files || []).map(f => h('button', { class: 'btn', onclick: () => { view = { doc: f }; render() } }, '查看结果')),
-        complete ? h('button', { class: 'btn', onclick: () => act({ type: 'dismiss', cardId: c.id }) }, '收起') : ['blocked', 'failed'].includes(status) ? h('button', { class: 'btn', onclick: () => { const info = prompt('补充信息后重试'); if (info !== null) act({ type: 'task-retry', commitmentId: c.commitmentId, info }) } }, '补充 / 重试') : null))
+        complete ? h('button', { class: 'btn', onclick: () => act({ type: 'dismiss', cardId: c.id }) }, '收起') : ['blocked', 'failed'].includes(status) ? h('button', { class: 'btn', onclick: () => { const info = prompt('补充信息后重试'); if (info !== null) act({ type: 'task-retry', taskId: c.taskId, info }) } }, '补充 / 重试') : null))
   }
   if (c.kind === 'opportunity') return h('div', { class: 'card' },
     h('div', { class: 'card-top' }, h('span', {}, c.app), closeBtn(c)),
@@ -173,16 +197,14 @@ function cardView(c) {
       c.plan ? h('div', {}, h('pre', {}, JSON.stringify(c.plan.step, null, 2)), h('p', {}, c.plan.why)) : null,
       c.executionMessage ? h('p', {}, c.executionMessage) : null))
   if (c.kind === 'consent') {
-    const nameInput = c.needName ? h('input', { class: 'scope', placeholder: `你在 ${c.app} 里显示的名字（用来认出哪句是你说的）`, onfocus: () => { editing = { consent: c.id }; post({ focus: true }) }, onblur: () => { editing = null } }) : null
-    const yes = () => { act({ type: 'app-consent', app: c.app, choice: 'on', myName: nameInput?.value ?? '' }); editing = null; say(`好，我开始看${c.app}了。`, 2500, 'quiet') }
+    const yes = () => { act({ type: 'app-consent', app: c.app, choice: 'on' }); editing = null; say(`好，我开始看${c.app}了。`, 2500, 'quiet') }
     return h('div', { class: 'card card-consent' },
     h('div', { class: 'card-top' }, h('span', { class: 'kind' }, '第一次见到'), h('span', {}, c.at)),
     h('div', { class: 'title' }, c.title),
     h('ul', { class: 'consent' },
       h('li', {}, '只在应用位于前台时观察页面变化；文字识别在本机完成'),
       h('li', {}, '发现值得帮忙的变化时给出建议；识别文字会交给模型判断，操作另行确认'),
-      h('li', {}, '随时可以在「设置」里关掉，或对某个会话说「不看」')),
-    nameInput,
+      h('li', {}, '随时可以在「设置」里关掉')),
     h('div', { class: 'actions' },
       h('button', { class: 'btn primary', onclick: yes }, '看'),
       h('button', { class: 'btn', onclick: () => { editing = null; act({ type: 'app-consent', app: c.app, choice: 'off' }) } }, '不看'),
@@ -200,67 +222,16 @@ function cardView(c) {
   if (c.kind === 'wrap') return h('div', { class: 'card card-wrap' },
     h('div', { class: 'card-top' }, h('span', { class: 'kind' }, '下班收尾'), h('span', {}, c.at), closeBtn(c)),
     h('div', { class: 'title' }, c.title),
-    h('ul', { class: 'wrap' }, c.items.map(i => h('li', { class: i.status === 'done' ? 'is-done' : '' },
-      h('span', { class: 'dot' }, i.status === 'done' ? '✓' : ''),
-      h('span', {}, h('b', {}, i.todo || `${i.to} · ${i.what}`), h('small', {}, STATUS[i.status] + (i.doneAt ? ` · ${i.doneAt}` : ''))),
-      ['ready', 'copied'].includes(i.status) ? h('button', { class: 'link', onclick: () => { act({ type: 'open-card', commitmentId: i.id }); view = 'cards' } }, '看看') : null))))
+    h('ul', { class: 'wrap' }, (c.items || []).map(i => h('li', { class: isComplete(i.status) ? 'is-done' : '' },
+      h('span', { class: 'dot' }, isComplete(i.status) ? '✓' : ''),
+      h('span', {}, h('b', {}, i.todo || i.what), h('small', {}, (STATUS[i.status] || i.status) + (i.doneAt ? ' · ' + i.doneAt : '')))))))
 
-  // 承诺
-  const id = c.commitmentId
-  const kind = c.source === 'manual' ? ({ ready: '任务 · 已备好', missing: '任务 · 需要信息', copied: '结果已复制', confirm: '确认完成' }[c.phase]) : { ready: '承诺 · 已备好', missing: '承诺 · 还差一点', copied: '等你发出', confirm: '是这条吗' }[c.phase]
-  return h('div', { class: `card card-commitment phase-${c.phase}` },
-    h('div', { class: 'card-top' }, h('span', { class: 'kind' }, kind), h('span', {}, c.at), closeBtn(c)),
-    h('div', { class: 'title' }, c.title),
-    c.phase === 'confirm' ? h('div', { class: 'msg' }, h('small', {}, '你刚发的'), c.confirmQuote) : h('div', { class: 'why' }, c.why),
-    c.phase === 'copied' ? h('div', { class: 'hint' }, c.app ? `去${c.app}里和「${c.conv}」的聊天粘贴发送。发出去我会自动划掉。` : '结果已复制，处理后可标记完成。') : null,
-    c.message && c.phase !== 'confirm' ? h('div', { class: 'msg' }, h('small', {}, c.source === 'manual' ? '处理结果' : '回复草稿'), c.message) : null,
-    c.phase === 'missing' ? missingView(c.missing) : null,
-    c.docs?.length && c.phase !== 'confirm' ? h('div', { class: 'chips' }, c.docs.map(d => h('button', { class: 'chip', onclick: () => { view = { doc: d }; render() } }, '📄 ' + d.split('/').pop()))) : null,
-    editing?.id === id ? editor(c) : h('div', { class: 'actions' }, actionsFor(c)))
+  return h('div', { class: 'card' },
+    h('div', { class: 'card-top' }, h('span', { class: 'kind' }, c.kind), closeBtn(c)),
+    h('div', { class: 'title' }, c.title || '一条更新'))
 }
 const closeBtn = c => h('button', { class: 'x', title: '先放着', onclick: () => act({ type: 'dismiss', cardId: c.id }) }, '×')
-
-function actionsFor(c) {
-  const id = c.commitmentId
-  const edit = mode => () => { editing = { id, mode }; render(); setTimeout(() => panel.querySelector('textarea')?.focus(), 30); post({ focus: true }) }
-  switch (c.phase) {
-    case 'confirm': return [
-      h('button', { class: 'btn primary', onclick: () => act({ type: 'sent', commitmentId: id }) }, '是，划掉'),
-      h('button', { class: 'btn', onclick: () => act({ type: 'not-it', commitmentId: id }) }, '不是')]
-    case 'copied': return [
-      h('button', { class: 'btn primary', onclick: () => act({ type: 'sent', commitmentId: id }) }, c.source === 'manual' ? '已完成 ✓' : '发了 ✓'),
-      h('button', { class: 'btn', onclick: () => act({ type: 'copy', commitmentId: id }) }, '再复制一次')]
-    case 'missing': return [
-      h('button', { class: 'btn primary', onclick: edit('supply') }, '补上信息'),
-      h('button', { class: 'btn', onclick: () => act({ type: 'drop', commitmentId: id }) }, '不用了')]
-    default: return [
-      h('button', { class: 'btn primary', onclick: () => { act({ type: 'copy', commitmentId: id }); say(c.app ? `复制好了，去${c.app}里和「${c.conv}」的聊天粘贴。` : '复制好了。', 3500, 'quiet') } }, c.app ? `复制并打开${c.app}` : '复制'),
-      h('button', { class: 'btn', onclick: edit('revise') }, '改一下'),
-      h('button', { class: 'btn', onclick: () => act({ type: 'drop', commitmentId: id }) }, '不用了')]
-  }
-}
-
-function editor(c) {
-  const supplyMode = editing.mode === 'supply'
-  const input = h('textarea', { class: 'reason', placeholder: supplyMode ? '把缺的告诉我，比如：W45 DAU 11.2 万，付费团队 1350 家' : '哪里不对？比如：语气太正式了 / 给老板的别用「我觉得」/ 少了上周的数据' })
-  const submit = () => {
-    const v = input.value.trim(); if (!v) return
-    editing = null
-    act({ type: supplyMode ? 'supply' : 'revise', commitmentId: c.commitmentId, [supplyMode ? 'info' : 'reason']: v })
-    say(supplyMode ? '收到，我补上。' : '好，我按你说的改。', 2500, 'quiet')
-  }
-  input.addEventListener('keydown', e => { if (e.key === 'Enter' && (e.metaKey || e.ctrlKey)) submit() })
-  return h('div', { class: 'revise' }, input, h('div', { class: 'actions' },
-    h('button', { class: 'btn primary', onclick: submit }, supplyMode ? '补上' : '按这个改'),
-    h('button', { class: 'btn', onclick: () => { editing = null; render() } }, '算了')))
-}
-
-function missingView(text) {
-  const box = h('div', { class: 'missing-body' })
-  renderBlocks(box, mdBlocks((text || '').replace(/^#.*\n+/, '')).blocks)
-  return h('div', { class: 'missing' }, h('small', {}, '还缺这些，补上我就能写完'), box)
-}
-const STATUS = { queued: '排队中', running: '正在执行', completed: '已完成', blocked: '已阻塞', failed: '执行失败', open: '未开始：缺少数据或执行能力', drafting: '正在处理', ready: '结果已备好', copied: '结果已复制', sent: '已发', done: '已完成', dropped: '不用了' }
+const STATUS = { queued: '排队中', running: '正在执行', completed: '已完成', blocked: '已阻塞', failed: '执行失败', open: '未开始', done: '已完成', dropped: '不用了' }
 
 /* ── 其他视图 ── */
 const VERDICT = { ignore: ['忽略', 'v-ignore'], suspect: ['怀疑', 'v-suspect'], remember: ['记下', 'v-remember'], draft: ['起草', 'v-draft'], done: ['完成', 'v-done'], act: ['处理', 'v-draft'], private: ['没看', 'v-private'], speak: ['开口', 'v-speak'], learn: ['学到', 'v-learn'], error: ['出错', 'v-error'] }
@@ -289,7 +260,7 @@ function bookView() {
            h('button', { class: 'link danger', onclick: () => act({ type: 'rule-delete', id: r.id }) }, '删除')]
         : h('button', { class: 'link', onclick: () => act({ type: 'rule-toggle', id: r.id, enabled: false }) }, '停用')))
   return h('div', { class: 'scroll' },
-    h('p', { class: 'intro' }, '这里是我写东西前会先读的规则：有我从你的「改一下」里学来的，也可以你直接写。改完下次起草就生效。'),
+    h('p', { class: 'intro' }, '这里是我执行前会先读的规则。你可以自己加、改或停用。改完下次执行就生效。'),
     editing?.rule === 'new' ? ruleEditor(null) : h('button', { class: 'btn add', onclick: () => { editing = { rule: 'new' }; render() } }, '＋ 加一条规则'),
     on.length ? h('ol', { class: 'rules' }, on.map(ruleRow)) : editing?.rule === 'new' ? null : h('div', { class: 'empty' }, '还没有规则。你可以直接写一条，比如「给客户的消息都带上称呼」。'),
     off.length ? h('details', { class: 'off-rules' }, h('summary', {}, `已停用 ${off.length} 条`), h('ol', { class: 'rules' }, off.map(ruleRow))) : null,
@@ -314,20 +285,20 @@ function ruleEditor(r) {
 /* 在帮你盯的事：以「要做什么」为主，按时间分组；来源只是一个小标签，原话折叠 */
 function todayView() {
   const suggestions = S.cards.filter(c => c.kind === 'opportunity')
-  const all = S.commitments.filter(c => c.status !== 'dropped')
+  const all = (S.tasks || []).filter(c => c.status !== 'dropped')
   const day = d => { const x = new Date(d); x.setHours(0, 0, 0, 0); return x.getTime() }
   const today = day(Date.now()), tomorrow = today + 86400_000
   const groupOf = c => isComplete(c.status) ? 'done' : !c.due ? 'none' : day(c.due) <= today ? 'today' : day(c.due) === tomorrow ? 'tomorrow' : 'later'
   const GROUPS = [['today', '今天'], ['tomorrow', '明天'], ['later', '之后'], ['none', '没定时间'], ['done', '已完成']]
   const item = c => h('li', { class: isComplete(c.status) ? 'is-done' : '' },
-    h('button', { class: 'dot', disabled: ['queued', 'running'].includes(c.status), title: isComplete(c.status) ? '已完成' : '标记完成', onclick: () => c.status !== 'done' && act({ type: 'task-done', commitmentId: c.id }) }, isComplete(c.status) ? '✓' : ''),
+    h('button', { class: 'dot', disabled: ['queued', 'running'].includes(c.status), title: isComplete(c.status) ? '已完成' : '标记完成', onclick: () => !isComplete(c.status) && act({ type: 'task-done', taskId: c.id }) }, isComplete(c.status) ? '✓' : ''),
     h('span', {},
       h('b', {}, c.todo || c.what),
-      h('small', {}, [c.to && c.source !== 'manual' ? `给${c.to}` : '', c.dueText, (c.progress || STATUS[c.status]) + (c.doneAt ? ' ' + c.doneAt : '')].filter(Boolean).join(' · ')),
+      h('small', {}, [c.dueText, (c.progress || STATUS[c.status]) + (c.doneAt ? ' ' + c.doneAt : '')].filter(Boolean).join(' · ')),
       h('details', { class: 'src-detail' },
-        h('summary', {}, h('span', { class: `src-tag ${c.source === 'manual' ? 'manual' : 'wechat'}` }, c.source === 'manual' ? '你交办的' : `${c.app || '来源应用'} · ${short(c.conv)}`)),
-        h('small', { class: 'quote' }, c.source === 'manual' ? `「${c.quote}」` : c.request ? `${c.conv}：「${c.request}」→ 你：「${c.quote}」` : `你：「${c.quote}」`))),
-    c.source === 'manual' ? h('div', {}, (c.resultFiles || []).map(f => h('button', { class: 'link', onclick: () => { view = { doc: f }; render() } }, '查看结果')), ['blocked', 'failed', 'open'].includes(c.status) ? h('button', { class: 'link', onclick: () => { const info = prompt('补充信息后重试（可留空）'); if (info !== null) act({ type: 'task-retry', commitmentId: c.id, info }) } }, '补充 / 重试') : null) : ['ready', 'copied'].includes(c.status) ? h('button', { class: 'link', onclick: () => { act({ type: 'open-card', commitmentId: c.id }); view = 'cards' } }, '看草稿') : null)
+        h('summary', {}, h('span', { class: `src-tag ${c.source === 'suggestion' ? 'suggestion' : 'manual'}` }, c.source === 'suggestion' ? (c.app || '建议') : '你交办的')),
+        h('small', { class: 'quote' }, `「${c.quote || c.what}」`))),
+    h('div', {}, (c.resultFiles || []).map(f => h('button', { class: 'link', onclick: () => { view = { doc: f }; render() } }, '查看结果')), ['blocked', 'failed', 'open'].includes(c.status) ? h('button', { class: 'link', onclick: () => { const info = prompt('补充信息后重试（可留空）'); if (info !== null) act({ type: 'task-retry', taskId: c.id, info }) } }, '补充 / 重试') : null))
   const sections = GROUPS.map(([g, label]) => {
     const list = all.filter(c => groupOf(c) === g).reverse()
     if (!list.length) return null
@@ -351,7 +322,7 @@ function taskEditor() {
     h('button', { class: 'btn', onclick: () => { editing = null; render() } }, '取消')))
 }
 
-/* 设置：能看什么 / 怎么看 / 什么时候开口 / 起草能用什么 / 数据 */
+/* 设置：能看什么 / 怎么看 / 什么时候开口 / 材料 / 数据 */
 function settingsView() {
   const st = S.settings
   const set = patch => act({ type: 'settings', patch })
@@ -362,20 +333,11 @@ function settingsView() {
   const matInput = h('input', { class: 'scope', placeholder: '加一个文件夹，比如 ~/Projects', onfocus: () => { editing = { settings: true } }, onblur: () => { editing = null } })
   const addMat = () => { const v = matInput.value.trim(); if (!v) return; editing = null; set({ materials: [...st.materials, v] }) }
   matInput.addEventListener('keydown', e => { if (e.key === 'Enter') addMat() })
-  let clearArmed = false
-  const clearBtn = h('button', { class: 'btn', onclick: e => {
-    if (!clearArmed) { clearArmed = true; e.target.textContent = '再点一次确认清空'; e.target.classList.add('danger'); return }
-    act({ type: 'clear-transcripts' }); say('存下的聊天记录都清掉了。', 2500, 'quiet')
-  } }, '清空聊天记录')
   return h('div', { class: 'scroll settings' },
     S.demo ? h('p', { class: 'demo-banner is-on' }, S.demoNotice) : null,
     h('h4', {}, '能看什么'),
     h('p', { class: 'intro' }, '这里只显示拾遗实际发现过的应用。首次切换到一个新应用时，会询问是否观察；允许后才读取页面变化。观察和操作分别授权。'),
     h('div', { class: 'app-list' }, S.apps.length ? S.apps.map(appRow) : h('p', { class: 'intro' }, '还没有发现应用。请在桌面切换到你想让拾遗观察的应用，原生桌宠会询问你。')),
-    row('你的名字', 'Slack、Discord、Teams 这类应用靠名字认出哪句是你说的；多个名字用逗号分开',
-      h('input', { class: 'scope name-input', value: st.myNames.join('，'), placeholder: '比如：林夏, Lin Xia', onfocus: () => { editing = { settings: true } },
-        onblur: e => { editing = null; set({ myNames: e.target.value.split(/[,，]/) }) }, onkeydown: e => { if (e.key === 'Enter') e.target.blur() } })),
-    S.ignoreConvs.length ? row('不看的会话', '在已允许的应用里也跳过', h('div', { class: 'chips' }, S.ignoreConvs.map(cv => h('span', { class: 'chip' }, cv, ' ', h('button', { class: 'link', onclick: () => act({ type: 'unignore-conv', conv: cv }) }, '恢复'))))) : null,
 
     h('h4', {}, '怎么看'),
     row('截图间隔', '越短发现得越快，但更耗电。识别都在本机，不花 token；画面没变会跳过',
@@ -385,22 +347,22 @@ function settingsView() {
         : [h('button', { onclick: () => act({ type: 'pause', minutes: 60 }) }, '1 小时'), h('button', { onclick: () => act({ type: 'pause', until: 'morning' }) }, '到明早')])),
 
     h('h4', {}, '什么时候开口'),
-    row('早上开口时间', '截止在之后的事，当天这个时间才找你', h('input', { type: 'time', value: st.morningAt, onchange: e => set({ morningAt: e.target.value }) })),
-    row('下班收尾时间', '每天这个时间列出今天在盯的事', h('input', { type: 'time', value: st.wrapUpAt, onchange: e => set({ wrapUpAt: e.target.value }) })),
+    row('明早时间', '「暂停到明早」用这个时间', h('input', { type: 'time', value: st.morningAt, onchange: e => set({ morningAt: e.target.value }) })),
+    row('收尾时间', '每天这个时间汇总今天的任务', h('input', { type: 'time', value: st.wrapUpAt, onchange: e => set({ wrapUpAt: e.target.value }) })),
     row('每小时最多主动开口', '你主动点开的不算', h('select', { onchange: e => set({ speakBudgetPerHour: Number(e.target.value) }) }, [2, 4, 6, 10, 20].map(v => h('option', { value: v, selected: v === st.speakBudgetPerHour || null }, `${v} 次`)))),
 
-    h('h4', {}, '起草时能用什么'),
-    row('材料文件夹', '要交文档时，拾遗只读地在这些地方找材料', null),
+    h('h4', {}, '执行时能用什么'),
+    row('材料文件夹', '准备结果时，拾遗只读地在这些地方找材料', null),
     h('div', { class: 'mats' }, st.materials.map(m => h('span', { class: 'chip' }, m, ' ', h('button', { class: 'link', onclick: () => set({ materials: st.materials.filter(x => x !== m) }) }, '移除'))),
       h('span', { class: 'mat-add' }, matInput, h('button', { class: 'btn', onclick: addMat }, '加上'))),
 
     h('h4', {}, '数据'),
-    row('聊天记录', `只存在你电脑上：${S.home}`, h('div', { class: 'seg' }, h('button', { onclick: () => act({ type: 'open-data' }) }, '打开文件夹'), clearBtn)))
+    row('本机数据', `状态和结果在：${S.home}`, h('button', { class: 'btn', onclick: () => act({ type: 'open-data' }) }, '打开文件夹')))
 }
 
 function docView(path) {
   const box = h('div', { class: 'scroll doc' }, '加载中…')
-  fetch('/file?path=' + encodeURIComponent(path)).then(r => r.text()).then(t => {
+  fetch('/file?path=' + encodeURIComponent(path), { headers: authHeaders() }).then(r => r.text()).then(t => {
     const { blocks, cites } = mdBlocks(t)
     renderBlocks(box, blocks)
     box.append(h('p', { class: 'path' }, `${S.home}/workspace/${path}`))
@@ -408,7 +370,7 @@ function docView(path) {
       const b = e.target.closest('.cite'); if (!b) return
       const c = cites[Number(b.dataset.cite)]
       box.querySelector('.cite-pop')?.remove()
-      const src = await (await fetch('/file?path=' + encodeURIComponent(c.path))).text().catch(() => '')
+      const src = await (await fetch('/file?path=' + encodeURIComponent(c.path), { headers: authHeaders() })).text().catch(() => '')
       const start = Math.max(1, c.line - 1)
       const lines = src.split('\n').slice(start - 1, c.end + 1)
       b.after(h('span', { class: 'cite-pop' }, h('b', {}, `${c.path.replace(/^.*\/(?=[^/]+\/[^/]+$)/, '…/')} 第 ${c.line} 行`),
