@@ -184,14 +184,15 @@ function cardView(c) {
     c.status === 'working' ? h('p', {}, c.progress || '等待模型处理') : null,
     h('div', { class: 'actions' },
       ...opportunityActions(c).map(action => {
-        const labels = { analysis: c.status === 'failed' ? '重试分析' : c.dwell ? '分析当前页面' : '分析并准备结果', task: c.status === 'delegated' ? '查看任务' : '交给拾遗执行', ui: '规划界面操作', refresh: '重新检查建议', dismiss: c.result || c.execution === 'verified' ? '收起' : '忽略', 'copy-result': '复制结果', execute: '确认执行这一步' }
+        const labels = { analysis: c.status === 'failed' ? '重试分析' : c.dwell ? '分析当前页面' : '分析并准备结果', task: c.status === 'delegated' ? '查看任务' : '交给拾遗执行', ui: '规划界面操作', refresh: '重新检查建议', dismiss: c.result || c.execution === 'verified' ? '收起' : '忽略', 'copy-result': '复制结果', execute: '确认执行这一步', 'format-apply': '一起改', 'format-confirm': '替换原件', 'format-cancel': '先不替换', 'format-undo': '撤销替换' }
         const click = () => {
           if (action === 'copy-result') { navigator.clipboard.writeText(c.result).catch(() => say('复制失败，请手动选择结果', 3000)); return }
           if (action === 'task' && c.status === 'delegated') { view = 'today'; render(); return }
-          const types = { analysis: 'review-page', task: 'delegate-opportunity', ui: 'plan-page', refresh: 'refresh-opportunity', dismiss: 'dismiss', execute: 'execute-page' }
+          const types = { analysis: 'review-page', task: 'delegate-opportunity', ui: 'plan-page', refresh: 'refresh-opportunity', dismiss: 'dismiss', execute: 'execute-page', 'format-apply': 'format-apply', 'format-confirm': 'format-confirm', 'format-cancel': 'format-cancel', 'format-undo': 'format-undo' }
           act({ type: types[action], cardId: c.id })
         }
-        return h('button', { class: 'btn', onclick: click }, labels[action])
+        const primary = action === 'format-apply' || action === 'format-confirm'
+        return h('button', { class: primary ? 'btn primary' : 'btn', onclick: click }, labels[action])
       }),
       c.stale ? h('p', {}, '来源页面已变化，旧建议需重新检查。') : null,
       c.plan ? h('div', {}, h('pre', {}, JSON.stringify(c.plan.step, null, 2)), h('p', {}, c.plan.why)) : null,
@@ -370,6 +371,16 @@ function settingsView() {
     row('暂停', pauseText, h('div', { class: 'seg' },
       S.paused ? h('button', { onclick: () => act({ type: 'pause', off: true }) }, '取消暂停')
         : [h('button', { onclick: () => act({ type: 'pause', minutes: 60 }) }, '1 小时'), h('button', { onclick: () => act({ type: 'pause', until: 'morning' }) }, '到明早')])),
+
+    h('h4', {}, '重复排版'),
+    h('p', { class: 'intro' }, '只数鼠标按下、拖动、松开，以及 ⌘Z 和 ⇧⌘Z 的次数，不记录你打了哪些字。这些次数用来发现你在 PowerPoint 或 Keynote 里反复排版。需要系统的「输入监测」，可以关掉。辅助功能用来读「撤销 移动」这类菜单名，以及你在第几页，不读取正文。不授权时，原来的页面观察照常，只是不会提出代改幻灯片。'),
+    row('发现重复排版', st.behaviorWatch === false ? '已关闭，不会申请权限，也不会读文稿' : [S.inputAccess === false ? '输入监测还没允许' : S.inputAccess ? '输入监测已允许' : '输入监测待桌宠报告', S.axAccess === false ? '辅助功能还没允许' : S.axAccess ? '辅助功能已允许' : '辅助功能待桌宠报告'].join(' · '),
+      h('div', { class: 'seg' },
+        h('button', { class: st.behaviorWatch !== false ? 'is-on' : '', onclick: () => set({ behaviorWatch: true }) }, '开'),
+        h('button', { class: st.behaviorWatch === false ? 'is-on' : '', onclick: () => set({ behaviorWatch: false }) }, '关'))),
+    st.behaviorWatch === false ? null : h('div', { class: 'actions' },
+      h('button', { class: 'btn', onclick: () => act({ type: 'open-input-privacy' }) }, '打开输入监测'),
+      h('button', { class: 'btn', onclick: () => act({ type: 'open-ax-privacy' }) }, '打开辅助功能')),
 
     h('h4', {}, '什么时候开口'),
     row('明早时间', '「暂停到明早」用这个时间', h('input', { type: 'time', value: st.morningAt, onchange: e => set({ morningAt: e.target.value }) })),

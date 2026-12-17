@@ -62,6 +62,334 @@ func readDaemonLink() -> DaemonLink {
     return DaemonLink(base: URL(string: "http://127.0.0.1:\(port)")!, token: token)
 }
 
+/// 输入监测只计次数：按下、拖动、松开，以及 ⌘Z / ⇧⌘Z。
+/// 字符只用来判断这一下是不是撤销，不写进任何属性。没有权限就保持关闭。
+final class InputWatch {
+    var post: ((String, [String: Any]) -> Void)?
+    private var enabled = false
+    private var askedListen = false
+    private var askedAX = false
+    private var tap: CFMachPort?
+    private var source: CFRunLoopSource?
+    private var monitor: Any?
+    private var flush: Timer?
+    private var retry: Timer?
+    private var pollTimer: Timer?
+    private var observer: AXObserver?
+    private var axPid: pid_t = 0
+    private var bundle = ""
+    private var appName = ""
+    private var down = 0
+    private var drag = 0
+    private var up = 0
+    private var undo = 0
+    private var redo = 0
+    private var lastInput: TimeInterval = 0
+    private var dragging = false
+    private var lastPoll: TimeInterval = 0
+    private var lastAxPost: TimeInterval = 0
+    private var slideHint = ""
+    private var elementKey = ""
+    private var reportedInput: Bool?
+    private var reportedAX: Bool?
+    private let decks: Set<String> = ["com.microsoft.Powerpoint", "com.microsoft.PowerPoint", "com.apple.iWork.Keynote"]
+    private let axNotes = [kAXFocusedUIElementChangedNotification, kAXSelectedChildrenChangedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification]
+
+    func sync(_ on: Bool) {
+        if on == enabled {
+            if on && tap == nil && monitor == nil { start() }
+            return
+        }
+        enabled = on
+        if on { start() } else { stop() }
+    }
+
+    private func start() {
+        let trusted = CGPreflightListenEventAccess()
+        if !trusted && !askedListen {
+            askedListen = true
+            _ = CGRequestListenEventAccess()
+        }
+        if !AXIsProcessTrusted() && !askedAX {
+            askedAX = true
+            let key = kAXTrustedCheckOptionPrompt.takeUnretainedValue() as String
+            _ = AXIsProcessTrustedWithOptions([key: true] as CFDictionary)
+        }
+        reportAccess()
+        if CGPreflightListenEventAccess() && tap == nil && monitor == nil {
+            if !installTap() { installMonitor() }
+        }
+        if flush == nil {
+            flush = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.flushCounts() }
+        }
+        if retry == nil {
+            retry = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                guard let self, self.enabled else { return }
+                if self.tap == nil && self.monitor == nil { self.start() }
+                else { self.reportAccess() }
+            }
+        }
+        retargetAX()
+    }
+
+    private func stop() {
+        flush?.invalidate(); flush = nil
+        retry?.invalidate(); retry = nil
+        pollTimer?.invalidate(); pollTimer = nil
+        if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
+        if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
+        self.tap = nil
+        self.source = nil
+        if let monitor { NSEvent.removeMonitor(monitor) }
+        self.monitor = nil
+        clearAX()
+        down = 0; drag = 0; up = 0; undo = 0; redo = 0
+        dragging = false
+    }
+
+    private func installTap() -> Bool {
+        let types: [CGEventType] = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .rightMouseDragged, .rightMouseUp, .keyDown]
+        var mask: CGEventMask = 0
+        for kind in types { mask |= CGEventMask(1) << CGEventMask(kind.rawValue) }
+        let info = Unmanaged.passUnretained(self).toOpaque()
+        guard let created = CGEvent.tapCreate(tap: .cgSessionEventTap, place: .headInsertEventTap, options: .listenOnly, eventsOfInterest: mask, callback: { _, type, event, user in
+            if let user { Unmanaged<InputWatch>.fromOpaque(user).takeUnretainedValue().note(type, event) }
+            return Unmanaged.passUnretained(event)
+        }, userInfo: info) else { return false }
+        tap = created
+        source = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, created, 0)
+        if let source { CFRunLoopAddSource(CFRunLoopGetMain(), source, .commonModes) }
+        CGEvent.tapEnable(tap: created, enable: true)
+        return true
+    }
+
+    private func installMonitor() {
+        let mask: NSEvent.EventTypeMask = [.leftMouseDown, .leftMouseDragged, .leftMouseUp, .rightMouseDown, .rightMouseDragged, .rightMouseUp, .keyDown]
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: mask) { [weak self] event in self?.noteNS(event) }
+    }
+
+    private func note(_ type: CGEventType, _ event: CGEvent) {
+        if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+            if let tap { CGEvent.tapEnable(tap: tap, enable: true) }
+            return
+        }
+        if type != .leftMouseDragged && type != .rightMouseDragged { bumpFront() }
+        switch type {
+        case .leftMouseDown, .rightMouseDown:
+            down += 1; dragging = false; touch()
+        case .leftMouseDragged, .rightMouseDragged:
+            drag += 1; dragging = true; touch()
+        case .leftMouseUp, .rightMouseUp:
+            up += 1; dragging = false; touch(); schedulePoll()
+        case .keyDown:
+            let kind = chord(event)
+            if kind == 1 { undo += 1; touch() }
+            else if kind == 2 { redo += 1; touch() }
+        default:
+            break
+        }
+    }
+
+    /// 1 = 撤销，2 = 重做。比较完就丢掉字符。
+    private func chord(_ event: CGEvent) -> Int {
+        guard event.flags.contains(.maskCommand) else { return 0 }
+        let z = event.getIntegerValueField(.keyboardEventKeycode) == 6 || event.unicodeString?.lowercased() == "z"
+        if !z { return 0 }
+        return event.flags.contains(.maskShift) ? 2 : 1
+    }
+
+    private func noteNS(_ event: NSEvent) {
+        if event.type != .leftMouseDragged && event.type != .rightMouseDragged { bumpFront() }
+        switch event.type {
+        case .leftMouseDown, .rightMouseDown:
+            down += 1; dragging = false; touch()
+        case .leftMouseDragged, .rightMouseDragged:
+            drag += 1; dragging = true; touch()
+        case .leftMouseUp, .rightMouseUp:
+            up += 1; dragging = false; touch(); schedulePoll()
+        case .keyDown:
+            guard event.modifierFlags.contains(.command) else { return }
+            let z = event.keyCode == 6 || event.charactersIgnoringModifiers?.lowercased() == "z"
+            if !z { return }
+            if event.modifierFlags.contains(.shift) { redo += 1 } else { undo += 1 }
+            touch()
+        default:
+            break
+        }
+    }
+
+    private func bumpFront() {
+        guard let app = NSWorkspace.shared.frontmostApplication else { return }
+        let next = app.bundleIdentifier ?? ""
+        if next == bundle { return }
+        flushCounts()
+        bundle = next
+        appName = app.localizedName ?? ""
+        retargetAX()
+    }
+
+    private func touch() { lastInput = Date().timeIntervalSince1970 }
+
+    private func flushCounts() {
+        guard enabled, down + drag + up + undo + redo > 0 else { return }
+        post?("behavior", [
+            "kind": "counts", "bundle": bundle, "name": appName,
+            "down": down, "drag": drag, "up": up, "undo": undo, "redo": redo,
+            "dragging": dragging, "lastInputAt": lastInput * 1000,
+            "at": Date().timeIntervalSince1970 * 1000,
+        ])
+        down = 0; drag = 0; up = 0; undo = 0; redo = 0
+    }
+
+    private func schedulePoll() {
+        guard enabled, decks.contains(bundle), AXIsProcessTrusted() else { return }
+        pollTimer?.invalidate()
+        pollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) { [weak self] _ in self?.pollUndo() }
+    }
+
+    private func pollUndo() {
+        let now = Date().timeIntervalSince1970
+        if now - lastPoll < 0.45 { return }
+        lastPoll = now
+        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+        guard let title = undoTitle(pid: app.processIdentifier), title.count <= 80 else { return }
+        var body: [String: Any] = ["kind": "gesture", "bundle": bid, "title": title, "at": now * 1000]
+        if let slide = slideNumber(slideHint) { body["slide"] = slide }
+        if !elementKey.isEmpty { body["element"] = elementKey }
+        post?("behavior", body)
+    }
+
+    private func reportAccess() {
+        let input = CGPreflightListenEventAccess()
+        let ax = AXIsProcessTrusted()
+        if input == reportedInput && ax == reportedAX { return }
+        reportedInput = input
+        reportedAX = ax
+        post?("behavior", ["kind": "access", "input": input, "accessibility": ax])
+    }
+
+    private func retargetAX() {
+        clearAX()
+        guard enabled, AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
+              let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+        let pid = app.processIdentifier
+        var created: AXObserver?
+        let err = AXObserverCreate(pid, { _, element, notification, refcon in
+            guard let refcon else { return }
+            Unmanaged<InputWatch>.fromOpaque(refcon).takeUnretainedValue().onAX(notification as String, element)
+        }, &created)
+        guard err == .success, let created else { return }
+        observer = created
+        axPid = pid
+        let appEl = AXUIElementCreateApplication(pid)
+        let ref = Unmanaged.passUnretained(self).toOpaque()
+        for name in axNotes { AXObserverAddNotification(created, appEl, name as CFString, ref) }
+        CFRunLoopAddSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(created), .defaultMode)
+    }
+
+    private func clearAX() {
+        if let observer, axPid != 0 {
+            let appEl = AXUIElementCreateApplication(axPid)
+            for name in axNotes { AXObserverRemoveNotification(observer, appEl, name as CFString) }
+            CFRunLoopRemoveSource(CFRunLoopGetMain(), AXObserverGetRunLoopSource(observer), .defaultMode)
+        }
+        observer = nil
+        axPid = 0
+    }
+
+    private func onAX(_ note: String, _ element: AXUIElement) {
+        let now = Date().timeIntervalSince1970
+        if now - lastAxPost < 0.3 { return }
+        lastAxPost = now
+        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+        let root = AXUIElementCreateApplication(app.processIdentifier)
+        let focused = axElement(root, kAXFocusedUIElementAttribute) ?? element
+        elementKey = elementIdentity(focused)
+        slideHint = findSlideHint(app.processIdentifier) ?? slideHint
+        let doc = axElement(root, kAXFocusedWindowAttribute).map { String(axString($0, kAXTitleAttribute).prefix(160)) } ?? ""
+        var body: [String: Any] = ["kind": "ax", "bundle": bid, "at": now * 1000, "notification": axKind(note)]
+        if let slide = slideNumber(slideHint) {
+            body["slide"] = slide
+            body["slideHint"] = slideHint
+        }
+        if !elementKey.isEmpty { body["element"] = elementKey }
+        if !doc.isEmpty { body["doc"] = doc }
+        post?("behavior", body)
+    }
+
+    private func axKind(_ note: String) -> String {
+        if note.contains("Selected") { return "selection" }
+        if note.contains("Window") { return "window" }
+        return "focus"
+    }
+}
+
+private func axRaw(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
+    var value: CFTypeRef?
+    guard AXUIElementCopyAttributeValue(element, key as CFString, &value) == .success else { return nil }
+    return value
+}
+private func axString(_ element: AXUIElement, _ key: String) -> String { axRaw(element, key) as? String ?? "" }
+private func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? { axRaw(element, key) as? AXUIElement }
+private func axChildren(_ element: AXUIElement) -> [AXUIElement] { axRaw(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
+
+private func undoTitle(pid: pid_t) -> String? {
+    let app = AXUIElementCreateApplication(pid)
+    guard let bar = axElement(app, kAXMenuBarAttribute) else { return nil }
+    for menu in axChildren(bar) {
+        let title = axString(menu, kAXTitleAttribute)
+        if title != "Edit" && title != "编辑" { continue }
+        for node in axChildren(menu) {
+            for item in [node] + axChildren(node) {
+                let name = axString(item, kAXTitleAttribute)
+                if name.hasPrefix("Undo") || name.hasPrefix("撤销") || name.hasPrefix("还原") { return name }
+            }
+        }
+    }
+    return nil
+}
+
+private func elementIdentity(_ element: AXUIElement) -> String {
+    let role = axString(element, kAXRoleAttribute).replacingOccurrences(of: "AX", with: "").lowercased()
+    guard !role.isEmpty else { return "" }
+    var point = CGPoint.zero
+    var size = CGSize.zero
+    if let pos = axRaw(element, kAXPositionAttribute) as? AXValue, let siz = axRaw(element, kAXSizeAttribute) as? AXValue {
+        withUnsafeMutablePointer(to: &point) { _ = AXValueGetValue(pos, .cgPoint, UnsafeMutableRawPointer($0)) }
+        withUnsafeMutablePointer(to: &size) { _ = AXValueGetValue(siz, .cgSize, UnsafeMutableRawPointer($0)) }
+    }
+    return "\(role)@\(Int(point.x / 24)):\(Int(point.y / 24)):\(Int(size.width / 24))"
+}
+
+private func findSlideHint(_ pid: pid_t) -> String? {
+    let app = AXUIElementCreateApplication(pid)
+    guard let win = axElement(app, kAXFocusedWindowAttribute) ?? axElement(app, kAXMainWindowAttribute) else { return nil }
+    var queue = [win]
+    var seen = 0
+    while !queue.isEmpty && seen < 40 {
+        let el = queue.removeFirst()
+        seen += 1
+        if let hint = wholeSlideHint(axString(el, kAXTitleAttribute)) { return hint }
+        if seen < 12 { queue.append(contentsOf: axChildren(el).prefix(8)) }
+    }
+    return nil
+}
+
+private func wholeSlideHint(_ text: String) -> String? {
+    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+    guard !trimmed.isEmpty, trimmed.count <= 40 else { return nil }
+    guard let re = try? NSRegularExpression(pattern: "^(?:幻灯片|Slide)\\s*\\d+(?:\\s*(?:/|of|／)\\s*\\d+)?$|^\\d+\\s*(?:/|of|／)\\s*\\d+$", options: [.caseInsensitive]) else { return nil }
+    let range = NSRange(trimmed.startIndex..., in: trimmed)
+    return re.firstMatch(in: trimmed, options: [], range: range) == nil ? nil : trimmed
+}
+
+private func slideNumber(_ hint: String) -> Int? {
+    guard let re = try? NSRegularExpression(pattern: "\\d+"),
+          let match = re.firstMatch(in: hint, range: NSRange(hint.startIndex..., in: hint)),
+          let range = Range(match.range, in: hint) else { return nil }
+    return Int(hint[range])
+}
+
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
 }
@@ -81,6 +409,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var hover: Timer?
     var outsideMonitor: Any?
     var daemon = readDaemonLink()
+    let inputWatch = InputWatch()
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let cfg = WKWebViewConfiguration()
@@ -109,6 +438,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(appChanged(_:)),
             name: NSWorkspace.didActivateApplicationNotification, object: nil)
         if !CGPreflightScreenCaptureAccess() { CGRequestScreenCaptureAccess() }
+        inputWatch.post = { [weak self] path, body in self?.post(path, body) }
         restartTimer()
         hover = Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { [weak self] _ in self?.updatePassThrough() }
         reportFocus(NSWorkspace.shared.frontmostApplication)
@@ -176,6 +506,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             let iv = min(10, max(1, w["interval"] as? Double ?? 2.5))
             if iv != interval { interval = iv; restartTimer() }
             lastHash = 0
+            if w["behavior"] != nil {
+                let behavior = (w["behavior"] as? Bool) ?? (w["behavior"] as? NSNumber)?.boolValue ?? false
+                inputWatch.sync(behavior)
+            }
         }
         if body["focus"] as? Bool == true { NSApp.activate(); panel.makeKey() }
         if body["quit"] as? Bool == true { NSApp.terminate(nil) }

@@ -10,6 +10,7 @@ export const OPPORTUNITY_LABEL = {
   assist: '协助',
   organize: '整理',
   workflow: '流程',
+  format: '排版',
 }
 
 export const FEEDBACK = {
