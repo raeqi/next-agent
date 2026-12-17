@@ -8,7 +8,7 @@
 
 ## 运行结构
 
-native/Shiyi.swift 的 NSPanel + WKWebView 承载 pet/ 界面。原生端报告前台应用，按白名单截取窗口并进行本机 Vision OCR，带本机令牌 POST /focus、/observe 给 daemon/main.mjs。界面用同一令牌订阅 /events，向 /action 提交用户操作。
+native/Shiyi.swift 的 NSPanel + WKWebView 承载 pet/ 界面。原生端报告前台应用，用 ScreenCaptureKit 截取白名单里的前台窗口（macOS 14+；没有屏幕录制权限就跳过），再做本机 Vision OCR，带本机令牌 POST /focus、/observe 给 daemon/main.mjs。界面用同一令牌订阅 /events，向 /action 提交用户操作。
 
 后台默认开发端口18746。scripts/start-desktop.sh 编译后把运行副本放到固定 ~/Applications/Shiyi.app，仅源码变化时重建，避免同步文件夹的扩展属性破坏签名；SHIYI_NATIVE_APP、SHIYI_NATIVE_BINARY、SHIYI_URL 指定运行副本与连接。数据默认 ~/.shiyi，SHIYI_HOME 可隔离。当前会话运行目录 /tmp/shiyi-desktop-live 为测试环境，不是正式安装方案。
 

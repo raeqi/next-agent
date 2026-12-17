@@ -16,3 +16,11 @@ jobs:
       - run: npm ci
       - run: npm test
       - run: node scripts/action-policy-test.mjs
+
+  native:
+    name: compile pet
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Compile native pet
+        run: sh scripts/build-native.sh

@@ -10,6 +10,7 @@ import Cocoa
 import WebKit
 import Vision
 import ApplicationServices
+import ScreenCaptureKit
 
 let DAEMON = URL(string: ProcessInfo.processInfo.environment["SHIYI_URL"] ?? "http://127.0.0.1:7801")!
 let TOKEN: String = {
@@ -130,7 +131,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             if iv != interval { interval = iv; restartTimer() }
             lastHash = 0
         }
-        if body["focus"] as? Bool == true { NSApp.activate(ignoringOtherApps: true); panel.makeKey() }
+        if body["focus"] as? Bool == true { NSApp.activate(); panel.makeKey() }
         if body["quit"] as? Bool == true { NSApp.terminate(nil) }
     }
 
@@ -148,39 +149,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func tick() {
         guard eyesOn, !busy, let app = NSWorkspace.shared.frontmostApplication,
               let bid = app.bundleIdentifier, watchBundles.contains(bid) else { return }
+        // 没有屏幕录制权限时不截图；启动时已经请求过一次。
         guard CGPreflightScreenCaptureAccess() else { return }
-        guard let (wid, bounds) = mainWindow(pid: app.processIdentifier) else { return }
-        guard let img = CGWindowListCreateImage(.null, .optionIncludingWindow, wid, [.boundsIgnoreFraming, .bestResolution]) else { return }
-        let h = fingerprint(img)
-        if h == lastHash { return }   // 画面没变，不 OCR
-        lastHash = h
         busy = true
-        DispatchQueue.global(qos: .utility).async {
-            let lines = self.ocr(img)
-            self.busy = false
-            self.post("observe", [
-                "app": app.localizedName ?? bid, "bundle": bid,
-                "window": ["w": bounds.width, "h": bounds.height],
-                "image": ["w": img.width, "h": img.height],
-                "lines": lines,
-            ])
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? bid
+        Task {
+            let shot = await self.captureMainWindow(pid: pid)
+            var hash: UInt64 = 0
+            var lines: [[String: Any]] = []
+            if let shot {
+                hash = self.fingerprint(shot.image)
+                if hash != self.lastHash { lines = self.ocr(shot.image) }
+            }
+            let changed = shot != nil && hash != self.lastHash
+            DispatchQueue.main.async {
+                self.busy = false
+                guard changed, let shot else { return }
+                self.lastHash = hash
+                self.post("observe", [
+                    "app": name, "bundle": bid,
+                    "window": ["w": shot.bounds.width, "h": shot.bounds.height],
+                    "image": ["w": shot.image.width, "h": shot.image.height],
+                    "lines": lines,
+                ])
+            }
         }
     }
 
-    /// 该进程在屏幕上的最大普通窗口。
-    func mainWindow(pid: pid_t) -> (CGWindowID, CGRect)? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        var best: (CGWindowID, CGRect)?
-        for w in list {
-            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                  (w[kCGWindowLayer as String] as? Int) == 0,
-                  let id = w[kCGWindowNumber as String] as? CGWindowID,
-                  let b = w[kCGWindowBounds as String] as? [String: Any],
-                  let r = CGRect(dictionaryRepresentation: b as CFDictionary),
-                  r.width > 400, r.height > 300 else { continue }
-            if best == nil || r.width * r.height > best!.1.width * best!.1.height { best = (id, r) }
+    /// 该进程在屏幕上的最大普通窗口。没有权限或没有合适窗口时返回 nil。
+    func captureMainWindow(pid: pid_t) async -> (image: CGImage, bounds: CGRect)? {
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        } catch {
+            return nil
         }
-        return best
+        let candidates = content.windows.filter { w in
+            w.owningApplication?.processID == pid && w.windowLayer == 0 && w.frame.width > 400 && w.frame.height > 300
+        }
+        guard let window = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let config = SCStreamConfiguration()
+        let scale = await MainActor.run { screenScale(for: window.frame) }
+        config.width = max(1, Int((window.frame.width * scale).rounded()))
+        config.height = max(1, Int((window.frame.height * scale).rounded()))
+        config.showsCursor = false
+        config.capturesAudio = false
+        do {
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            return (image, window.frame)
+        } catch {
+            return nil
+        }
     }
 
     /// 32×32 灰度缩略图的粗指纹，用来跳过没变化的画面。
@@ -265,6 +286,13 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--ocr" {
     let data = try! JSONSerialization.data(withJSONObject: ["image": ["w": cg.width, "h": cg.height], "lines": lines], options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     exit(0)
+}
+
+/// 窗口所在屏幕的像素倍率。必须在主线程读 NSScreen。
+func screenScale(for frame: CGRect) -> CGFloat {
+    let center = CGPoint(x: frame.midX, y: frame.midY)
+    let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
+    return screen?.backingScaleFactor ?? 2
 }
 
 let app = NSApplication.shared

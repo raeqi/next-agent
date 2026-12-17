@@ -20,8 +20,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
-swiftc -O -o "$APP/Contents/MacOS/Shiyi" "$ROOT/native/Shiyi.swift" \
-  -framework Cocoa -framework WebKit -framework Vision
+# 部署目标 macOS 14：窗口截图用 ScreenCaptureKit，不再用 macOS 15 已移除的 CGWindowListCreateImage。
+ARCH=$(uname -m)
+swiftc -O -target "${ARCH}-apple-macosx14.0" \
+  -o "$APP/Contents/MacOS/Shiyi" "$ROOT/native/Shiyi.swift" \
+  -framework Cocoa -framework WebKit -framework Vision -framework ScreenCaptureKit
 xattr -cr "$APP"
 codesign --force --sign - --identifier com.raeqi.shiyi "$APP"
 echo "✅ $APP"
