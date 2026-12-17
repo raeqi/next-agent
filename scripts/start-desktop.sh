@@ -14,7 +14,7 @@ mkdir -p "$(dirname "$DEST")"
 DATA="${SHIYI_HOME:-$HOME/.shiyi}"
 mkdir -p "$DATA"
 STAMP="$DATA/source.sha256"
-HASH=$(shasum -a 256 native/Shiyi.swift scripts/build-native.sh | shasum -a 256 | cut -d ' ' -f 1)
+HASH=$(shasum -a 256 native/Shiyi.swift scripts/build-native.sh scripts/sign-shiyi.sh | shasum -a 256 | cut -d ' ' -f 1)
 STALE="$DEST/Contents/source.sha256"
 REMOVED_STALE=0
 if [ -e "$STALE" ]; then
@@ -26,7 +26,7 @@ if [ ! -x "$DEST/Contents/MacOS/Shiyi" ] || [ ! -f "$STAMP" ] || [ "$(cat "$STAM
   printf '%s\n' "$HASH" > "$STAMP"
 elif [ "$REMOVED_STALE" = 1 ]; then
   xattr -cr "$DEST"
-  codesign --force --sign - --identifier com.raeqi.shiyi "$DEST"
+  sh scripts/sign-shiyi.sh "$DEST"
 fi
 codesign --verify --deep --strict "$DEST"
 if [ "$BUILD_ONLY" = 1 ]; then

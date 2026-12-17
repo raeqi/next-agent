@@ -26,5 +26,5 @@ swiftc -O -target "${ARCH}-apple-macosx14.0" \
   -o "$APP/Contents/MacOS/Shiyi" "$ROOT/native/Shiyi.swift" \
   -framework Cocoa -framework WebKit -framework Vision -framework ScreenCaptureKit
 xattr -cr "$APP"
-codesign --force --sign - --identifier com.raeqi.shiyi "$APP"
+sh "$ROOT/scripts/sign-shiyi.sh" "$APP"
 echo "✅ $APP"

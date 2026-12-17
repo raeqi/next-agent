@@ -40,7 +40,7 @@ actions.mjs 通过 Shiyi --inspect / --execute 读取 AX 控件或执行 setValu
 
 bridge/harness.mjs 通过项目内官方 SDK 启动匹配版本运行时，使用独立配置目录与显式 API key。triage / draft 进程池各自串行排队。Flash负责判断/规划，Pro负责处理/交付。session/wait 超时180秒，超时关闭对应池；排队时间不包含在单次执行超时内。缺少可靠单任务取消和精确排队位置。
 
-SSE重连成功清除过期断线气泡；前端静态资源需要重新加载才能更新。原生鼠标全局监听调用 window.shiyiDismiss，页面同时支持 Esc 与内部空白关闭。原生更新需重新签名，可能影响授权。
+SSE重连成功清除过期断线气泡；前端静态资源需要重新加载才能更新。原生鼠标全局监听调用 window.shiyiDismiss，页面同时支持 Esc 与内部空白关闭。原生副本用登录钥匙串里的稳定身份「Shiyi Local Signing」签名（`SHIYI_SIGN_IDENTITY` 可改），重建后指定要求不变，已授予的屏幕录制和辅助功能不会因 cdhash 变化而失效。建不出证书时退回 ad hoc，并在日志里说明授权会在下次重建时失效。
 
 ## 本机接口
 
