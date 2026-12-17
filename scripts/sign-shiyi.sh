@@ -74,17 +74,25 @@ extendedKeyUsage = critical, codeSigning
 subjectKeyIdentifier = hash
 1.2.840.113635.100.6.1.12 = critical,DER:05:00
 EOF
-  openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
+  if ! openssl req -x509 -newkey rsa:2048 -sha256 -days 3650 -nodes \
     -keyout "$TMP/key.pem" -out "$TMP/cert.pem" \
-    -config "$TMP/codesign.cnf" -extensions codesign_ext >/dev/null || return 1
-  if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
-    openssl pkcs12 -export -legacy -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-      -out "$TMP/shiyi.p12" -name "$SIGN_NAME" -passout pass: >/dev/null || return 1
-  else
-    openssl pkcs12 -export -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
-      -out "$TMP/shiyi.p12" -name "$SIGN_NAME" -passout pass: >/dev/null || return 1
+    -config "$TMP/codesign.cnf" -extensions codesign_ext >"$TMP/req.out" 2>"$TMP/req.err"; then
+    cat "$TMP/req.err" >&2
+    return 1
   fi
-  security import "$TMP/shiyi.p12" -k "$KC" -f pkcs12 -P "" -T /usr/bin/codesign -T /usr/bin/security >/dev/null || return 1
+  # 空密码的 PKCS#12 在 macOS 上常被 security import 当成口令错误。这个口令只保护马上就删掉的临时文件。
+  P12_PASS="shiyi-local"
+  if openssl pkcs12 -help 2>&1 | grep -q -- '-legacy'; then
+    PKCS12="openssl pkcs12 -export -legacy"
+  else
+    PKCS12="openssl pkcs12 -export"
+  fi
+  if ! $PKCS12 -inkey "$TMP/key.pem" -in "$TMP/cert.pem" \
+    -out "$TMP/shiyi.p12" -name "$SIGN_NAME" -passout pass:"$P12_PASS" >"$TMP/p12.out" 2>"$TMP/p12.err"; then
+    cat "$TMP/p12.err" >&2
+    return 1
+  fi
+  security import "$TMP/shiyi.p12" -k "$KC" -f pkcs12 -P "$P12_PASS" -T /usr/bin/codesign -T /usr/bin/security >/dev/null || return 1
   allow_codesign "$KC" || return 1
   rm -rf "$TMP"
   trap - EXIT
