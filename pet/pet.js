@@ -203,7 +203,7 @@ function cardView(c) {
     h('div', { class: 'title' }, c.title),
     h('ul', { class: 'consent' },
       h('li', {}, '只在应用位于前台时观察页面变化；文字识别在本机完成'),
-      h('li', {}, '发现值得帮忙的变化时给出建议；识别文字会交给模型判断，操作另行确认'),
+      h('li', {}, '出现报错、点名、时间或没填完的必填项时，才把新内容交给模型确认；操作另行确认'),
       h('li', {}, '随时可以在「设置」里关掉')),
     h('div', { class: 'actions' },
       h('button', { class: 'btn primary', onclick: yes }, '看'),
@@ -238,13 +238,17 @@ const VERDICT = { ignore: ['忽略', 'v-ignore'], filter: ['本地过滤', 'v-fi
 function insightView() {
   const n = v => S.insight.filter(e => e.verdict === v).length
   return h('div', { class: 'scroll' },
-    h('p', { class: 'intro' }, '只观察你允许的应用。时间、未读、滚动和过短文字在本地过滤，只累计次数；页面稳定后，才把新内容交给模型判断。'),
-    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['本地过滤', S.filteredChanges ?? 0], ['模型判断', S.judgeCalls ?? 0], ['忽略', n('ignore')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
+    h('p', { class: 'intro' }, '只观察你允许的应用。时间、未读、滚动和过短文字在本地过滤。没有报错、点名、截止时间或没填完的必填项时，默认不调用模型。'),
+    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['本地过滤', S.filteredChanges ?? 0], ['本地无信号', S.unsignaledChanges ?? 0], ['模型判断', S.judgeCalls ?? 0], ['忽略', n('ignore')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
+    (S.feedbackNotes || []).length ? h('div', { class: 'feedback-notes' },
+      S.feedbackNotes.map(n => h('div', { class: 'note' }, h('span', {}, n.text), h('button', { class: 'link', onclick: () => act({ type: 'feedback-reset', bundle: n.bundle, opportunityType: n.type }) }, '恢复'))),
+      S.feedbackNotes.length > 1 ? h('button', { class: 'link', onclick: () => act({ type: 'feedback-reset', all: true }) }, '全部恢复') : null) : null,
     h('label', { class: 'tech' }, h('input', { type: 'checkbox', checked: showTech || null, onchange: e => { showTech = e.target.checked; localStorage.setItem('shiyi.tech', showTech ? '1' : '0'); render() } }), '显示技术细节（哪一层判断、用了哪个模型、花了多久）'),
     h('ol', { class: 'ins' }, [...S.insight].reverse().map(e => {
       const [label, cls] = VERDICT[e.verdict] ?? [e.verdict, '']
+      const detail = [e.layer, e.signals ? `信号：${e.signals}` : '', e.cost].filter(Boolean).join(' · ')
       return h('li', {}, h('div', { class: 'ins-top' }, h('span', { class: `verdict ${cls}` }, label), h('span', { class: 'src' }, e.src), h('span', { class: 'at' }, e.at)),
-        h('div', {}, e.text), showTech && e.layer ? h('div', { class: 'cost' }, e.layer + (e.cost ? ' · ' + e.cost : '')) : null)
+        h('div', {}, e.text), showTech && detail ? h('div', { class: 'cost' }, detail) : null)
     })))
 }
 /* 我的工作方式：规则可以改、可以加、停用后可以重新启用 */
@@ -350,7 +354,8 @@ function settingsView() {
     row('明早时间', '「暂停到明早」用这个时间', h('input', { type: 'time', value: st.morningAt, onchange: e => set({ morningAt: e.target.value }) })),
     row('收尾时间', '每天这个时间汇总今天的任务', h('input', { type: 'time', value: st.wrapUpAt, onchange: e => set({ wrapUpAt: e.target.value }) })),
     row('每小时最多主动开口', '你主动点开的不算', h('select', { onchange: e => set({ speakBudgetPerHour: Number(e.target.value) }) }, [2, 4, 6, 10, 20].map(v => h('option', { value: v, selected: v === st.speakBudgetPerHour || null }, `${v} 次`)))),
-    row('每小时最多判断页面', `新内容满 ${st.minNewChars ?? 40} 个字、稳定 ${st.judgeStableSec ?? 4} 秒后才调用模型。本地过滤不占次数，开口次数另外算`, h('select', { onchange: e => set({ judgeBudgetPerHour: Number(e.target.value) }) }, [5, 10, 20, 40, 60].map(v => h('option', { value: v, selected: v === st.judgeBudgetPerHour || null }, `${v} 次`)))),
+    row('每小时最多判断页面', `有报错、点名、时间或未填完的必填项才判断。新内容默认满 ${st.minNewChars ?? 40} 个字、稳定 ${st.judgeStableSec ?? 4} 秒，明确信号可以更短。没有信号时不调用模型；很长的新内容大约每 30 分钟仍看一次`, h('select', { onchange: e => set({ judgeBudgetPerHour: Number(e.target.value) }) }, [5, 10, 20, 40, 60].map(v => h('option', { value: v, selected: v === st.judgeBudgetPerHour || null }, `${v} 次`)))),
+    row('你的称呼', '别人这样叫你时，拾遗会当成在找你。多个用顿号分隔', h('input', { class: 'scope name-input', placeholder: '比如：林夏、Xia', value: (st.userAliases || []).join('、'), onchange: e => set({ userAliases: e.target.value.split(/[、,，\s]+/).map(s => s.trim()).filter(Boolean) }) })),
 
     h('h4', {}, '执行时能用什么'),
     row('材料文件夹', '准备结果时，拾遗只读地在这些地方找材料', null),

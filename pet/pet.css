@@ -110,9 +110,14 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .wrap .is-done .dot { background: var(--ok); border-color: var(--ok); color: #fff; }
 .wrap .is-done b { color: var(--ink-3); text-decoration: line-through; font-weight: 500; }
 
-.stats { display: grid; grid-template-columns: repeat(5, 1fr); border: 1px solid var(--line); border-radius: 10px; background: var(--card); flex: none; }
-.stats div { text-align: center; padding: 5px 0; } .stats div + div { border-left: 1px solid var(--line); }
-.stats b { display: block; font-size: 16px; } .stats small { color: var(--ink-3); font-size: 11px; }
+.stats { display: grid; grid-template-columns: repeat(3, 1fr); border: 1px solid var(--line); border-radius: 10px; background: var(--card); flex: none; }
+.stats div { text-align: center; padding: 5px 2px; border-left: 1px solid var(--line); }
+.stats div:nth-child(3n + 1) { border-left: 0; }
+.stats div:nth-child(n + 4) { border-top: 1px solid var(--line); }
+.stats b { display: block; font-size: 16px; } .stats small { color: var(--ink-3); font-size: 10.5px; }
+.feedback-notes { display: flex; flex-direction: column; gap: 6px; }
+.feedback-notes .note { display: flex; gap: 8px; align-items: center; justify-content: space-between; background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 6px 10px; font-size: 12px; }
+.feedback-notes .note span { flex: 1; }
 .ins { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .ins li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12px; }
 .ins-top { display: flex; gap: 6px; align-items: center; font-size: 11.5px; }

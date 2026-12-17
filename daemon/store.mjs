@@ -34,6 +34,8 @@ const DEFAULT_CONFIG = {
   judgeStableSec: 4,
   // 每小时最多自动调用判断模型的次数（不含你手动重新检查，也不含开口预算）
   judgeBudgetPerHour: 20,
+  // 别人这样叫你时，当成在找你。空着也能认 @我 / @me，以及聊天里问「你」的句子
+  userAliases: [],
 }
 
 const CONFIG_PATH = join(HOME, 'config.json')
@@ -89,8 +91,11 @@ const EMPTY = {
   seenCount: 0,
   observedChanges: 0,
   filteredChanges: 0, // 本地滤掉、没有调用模型的页面变化
+  unsignaledChanges: 0, // 有新内容，但没有明确信号（或信号不够、类型已暂停）
   judgeCalls: 0,      // 自动判断实际调用模型的次数
   judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
+  feedback: {},       // bundle → 建议类型 → {shown, accepted, dismissed, ignored, app}
+  fallbackAt: {},     // bundle → 上次长文回看的时间戳
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
 }
