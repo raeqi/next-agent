@@ -119,7 +119,7 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .src { flex: 1; color: var(--ink-2); } .at { color: var(--ink-3); }
 .cost { font: 10.5px var(--mono); color: var(--ink-3); margin-top: 2px; }
 .verdict { border-radius: 5px; padding: 0 6px; font-weight: 600; font-size: 11px; }
-.v-ignore { background: #ece8e2; color: var(--ink-3); } .v-remember { background: var(--blue-soft); color: var(--blue); }
+.v-ignore, .v-filter { background: #ece8e2; color: var(--ink-3); } .v-remember { background: var(--blue-soft); color: var(--blue); }
 .v-act { background: var(--amber-soft); color: var(--amber-ink); } .v-private { background: var(--violet-soft); color: var(--violet); }
 .v-speak { background: var(--ink); color: #fff; } .v-learn { background: var(--ok-soft); color: var(--ok); } .v-error { background: var(--err-soft); color: var(--err); }
 .rules { margin: 0; padding-left: 20px; display: flex; flex-direction: column; gap: 10px; }

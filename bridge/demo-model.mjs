@@ -23,10 +23,16 @@ function quoted(text) {
 }
 
 function pageBody(prompt) {
+  const focusMarkers = ['这次新出现的消息（请主要根据它判断）：', '这次新出现的内容（请主要根据它判断）：']
+  const focus = focusMarkers.find(m => prompt.includes(m))
+  if (focus) {
+    const chunk = prompt.split(focus)[1] || ''
+    return chunk.split('\n页面文字')[0].split('\n内容（可能截断）')[0].split('\nactionMode:')[0].trim()
+  }
   const markers = ['内容（可能截断）：', '页面文字（按阅读顺序，不保证能分清说话人）：', '最近的聊天（me=用户本人，other=对方）：']
   const marker = markers.find(m => prompt.includes(m)) || markers[0]
   const chunk = prompt.split(marker)[1] || ''
-  return chunk.split('\nactionMode:')[0].split('\n上一屏还有：')[0].split('\n用户最近还在做：')[0].trim()
+  return chunk.split('\nactionMode:')[0].split('\n上一屏还有：')[0].split('\n更早一些的上下文：')[0].split('\n用户最近还在做：')[0].trim()
 }
 
 function clip(text, n = 42) {

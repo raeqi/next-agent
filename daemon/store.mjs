@@ -28,6 +28,12 @@ const DEFAULT_CONFIG = {
   draftModel: activeModels().draftModel,
   // 每小时最多主动开口次数（不含你主动点开）
   speakBudgetPerHour: 6,
+  // 新内容至少这么多字（汉字算 1 个）才自动交给模型
+  minNewChars: 40,
+  // 新内容稳定这么多秒后才判断，避免打在变化中途
+  judgeStableSec: 4,
+  // 每小时最多自动调用判断模型的次数（不含你手动重新检查，也不含开口预算）
+  judgeBudgetPerHour: 20,
 }
 
 const CONFIG_PATH = join(HOME, 'config.json')
@@ -81,6 +87,10 @@ const EMPTY = {
   insight: [],       // {at, src, text, verdict, layer?, cost?}
   seen: {},
   seenCount: 0,
+  observedChanges: 0,
+  filteredChanges: 0, // 本地滤掉、没有调用模型的页面变化
+  judgeCalls: 0,      // 自动判断实际调用模型的次数
+  judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
 }
@@ -139,3 +149,14 @@ export function maySpeak() {
   return state.spokenAt.length < config.speakBudgetPerHour
 }
 export function spoke() { state.spokenAt.push(Date.now()) }
+
+/** 自动页面判断的每小时上限。和开口预算分开计。 */
+export function mayJudge() {
+  const hourAgo = Date.now() - 3600_000
+  state.judgeCallsAt = (state.judgeCallsAt ?? []).filter(t => t > hourAgo)
+  return state.judgeCallsAt.length < (config.judgeBudgetPerHour || 20)
+}
+export function judged() {
+  ;(state.judgeCallsAt ??= []).push(Date.now())
+  state.judgeCalls = (state.judgeCalls ?? 0) + 1
+}

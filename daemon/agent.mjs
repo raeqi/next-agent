@@ -69,18 +69,20 @@ const parseJson = t => { const m = t.match(/\{[\s\S]*\}/); if (!m) throw new Err
  * 通用的「有没有值得出手的机会」。kind = chat | doc | other。
  * 只判断、不调用工具；大多数时候应该返回空。后续事项也只是普通建议。
  */
-export async function judgeOpportunity({ app, kind, title, text, recent = '' }) {
+export async function judgeOpportunity({ app, kind, title, text, recent = '', focus = '' }) {
   triageSession ??= `shiyi-triage-${Date.now().toString(36)}`
   live.thinking++; changed()
   try {
     const out = await run('triage', triageSession, [
       '你是「拾遗」的判断器：用户允许你看着他工作。你只做判断，不调用任何工具。',
       `现在是 ${new Date().toLocaleString('zh-CN', { hour12: false })}。用户正在「${app}」里${kind === 'chat' ? `看「${title}」里的对话` : `看「${title}」`}。`,
+      focus ? `${kind === 'chat' ? '这次新出现的消息' : '这次新出现的内容'}（请主要根据它判断）：\n${focus.slice(0, 4000)}` : '',
       kind === 'chat' ? '页面文字（按阅读顺序，不保证能分清说话人）：' : '内容（可能截断）：',
       text.slice(0, 6000),
-      recent ? `上一屏还有：${recent}` : '',
+      recent ? `更早一些的上下文：${recent}` : '',
       'actionMode: analysis=总结解释和分析；task=需要读取项目或材料、计算、修改影子文件并验证；ui=需要在当前界面点击或填写。代码修复任务属于task，不是ui。已完成或已被后续内容推翻的事项不要再建议。',
-      '判断此刻有没有值得主动提供的具体帮助。任何应用都一样，不要只盯着聊天。类型包括：',
+      focus ? '主要判断上面新出现的内容，全文和更早的上下文只用来理解它。旧内容里已经看过的事不要重复建议。' : '判断此刻有没有值得主动提供的具体帮助。',
+      '任何应用都一样，不要只盯着聊天。类型包括：',
       '- followup：页面里出现之后要做、要交、或答应别人的事',
       '- mismatch：内容里的具体数字、日期、事实可能和用户的其他材料对不上，值得核对（只在有具体可核对的东西时）',
       '- reminder：时间敏感、需要提醒的事（如会议时间改了）',

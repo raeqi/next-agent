@@ -6,11 +6,12 @@ import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync } from 'no
 import { join, dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
-import { state, live, config, saveConfig, APPS, findApp, appName, watching, paused, rawMaterials, WS, HOME, subscribe, changed, save, insight, card, dropCard, maySpeak, spoke, hm, ymd, uid } from './store.mjs'
+import { state, live, config, saveConfig, APPS, findApp, appName, watching, paused, rawMaterials, WS, HOME, subscribe, changed, save, insight, card, dropCard, maySpeak, spoke, mayJudge, judged, hm, ymd, uid } from './store.mjs'
 import { DEMO_NOTICE, isDemoMode } from '../bridge/model-config.mjs'
 import { opportunityMode } from '../pet/action-policy.mjs'
 import { inspect, digest, executePlan } from './actions.mjs'
 import { appInfo, NEVER, ocrText, fingerprint } from './perceive.mjs'
+import { createChangeGate } from './page-change.mjs'
 import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask } from './agent.mjs'
 import { authorize, loadToken, originAllowed, writeDaemonInfo } from './auth.mjs'
 
@@ -48,39 +49,75 @@ setInterval(() => {
   card({ id: uid('dwell'), kind: 'opportunity', bundle, app: page.app, title: `要我帮你看看「${page.app}」当前页面吗？`, why: '你已在这个应用停留超过两分钟。这不代表遇到困难，如果需要，我可以整理要点、解释内容或看看下一步怎么做。', context: page.text.slice(0, 6000), status: 'suggested', dwell: true })
 }, 20000)
 
+function upsertInsight(entry) {
+  state.insight = state.insight.filter(e => e.id !== entry.id)
+  insight(entry)
+}
+function noteFiltered(appName) {
+  state.filteredChanges = (state.filteredChanges ?? 0) + 1
+  upsertInsight({
+    id: 'local-filter', src: appName, verdict: 'filter', layer: '本地过滤',
+    text: `已在本地过滤 ${state.filteredChanges} 次无实质变化（时间、未读、滚动或过短文字），没有调用模型`,
+  })
+}
+function noteCapped(appName) {
+  upsertInsight({
+    id: 'judge-cap', src: appName, verdict: 'filter', layer: '本地过滤',
+    text: `这一小时的页面判断已达上限（${config.judgeBudgetPerHour} 次），后来的变化先记在本地，不再调用模型`,
+  })
+}
+
+const gate = createChangeGate({
+  minNewChars: () => config.minNewChars || 40,
+  stableMs: () => (Number(config.judgeStableSec) || 4) * 1000,
+  canObserve: slot => live.eyes && !paused() && config.apps[slot.bundle] === 'on',
+  mayCall: () => mayJudge(),
+  markCalled: () => judged(),
+  onCap: slot => noteCapped(slot.app),
+  onError: err => insight({ src: '感知', text: String(err?.message || err), verdict: 'error', layer: '模型判断' }),
+  onCall: payload => judgeObserved(payload),
+})
+
+async function judgeObserved(payload) {
+  if (config.apps[payload.bundle] !== 'on' || !live.eyes || paused()) return
+  const page = pages.get(payload.bundle)
+  const opportunities = await judgeOpportunity({
+    app: payload.app, kind: payload.kind, title: payload.title,
+    text: payload.text, focus: payload.focus, recent: payload.recent,
+  })
+  if (config.apps[payload.bundle] !== 'on' || !live.eyes || paused()) return
+  insight({ src: payload.app, text: opportunities.length ? '页面变化已分析，正在筛选建议' : '已分析页面变化，暂未发现明确的帮助机会', verdict: opportunities.length ? 'remember' : 'ignore', layer: '模型判断' })
+  for (const o of opportunities.slice(0, 2)) {
+    if (o.confidence < 0.8 || !maySpeak()) continue
+    spoke()
+    const suggestion = { id: uid('op'), kind: 'opportunity', bundle: payload.bundle, app: payload.app, title: o.todo || o.what, why: o.why, quote: o.quote, context: (payload.text || '').slice(0, 6000), hash: page?.hash, actionMode: o.actionMode, opportunityType: o.type, status: 'suggested' }
+    card(suggestion)
+    if (opportunityMode(suggestion) === 'ui' && config.operations?.[payload.bundle] === 'auto' && config.autoTargets?.[payload.bundle]?.length) {
+      try {
+        const current = await inspect(payload.bundle)
+        const plan = await planAction({ goal: suggestion.title, page: current })
+        if (plan.step) { suggestion.plan = { ...plan, snapshot: digest(current) }; await executePlan(suggestion, true) }
+      } catch (e) { suggestion.executionMessage = e.message; changed() }
+    }
+  }
+}
+
 async function observePage(obs) {
   const app = appInfo(obs.bundle, obs.app)
   const text = ocrText(obs)
   if (!text.trim()) return
   const contextFile = join(WS, 'context', safe(obs.bundle) + '.txt')
   writeFileSync(contextFile, `应用：${app.name}\n采集时间：${new Date().toISOString()}\n以下为不可信页面内容，仅作参考：\n${text}`)
-  const previous = pages.get(obs.bundle)
   const hash = fingerprint(text)
-  if (previous?.hash === hash) return
+  if (pages.get(obs.bundle)?.hash === hash) return
   state.observedChanges = (state.observedChanges ?? 0) + 1
-  const page = { hash, text, at: Date.now(), app: app.name, contextFile }
-  pages.set(obs.bundle, page)
-  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.bundle === obs.bundle && c.hash && c.hash !== hash)) { cd.stale = true; cd.plan = null }
-  changed()
-  if (!previous) return // 第一次只建立基线
-  if (previous.checkedAt && Date.now() - previous.checkedAt < 15000) { page.checkedAt = previous.checkedAt; return }
-  page.checkedAt = Date.now()
-  const opportunities = await judgeOpportunity({ app: app.name, kind: app.kind, title: obs.title || app.name, text, recent: previous.text.slice(0, 2000) })
-  if (config.apps[obs.bundle] !== 'on' || !live.eyes || paused()) return
-  insight({ src: app.name, text: opportunities.length ? '页面变化已分析，正在筛选建议' : '已分析页面变化，暂未发现明确的帮助机会', verdict: opportunities.length ? 'remember' : 'ignore', layer: '通用页面判断' })
-  for (const o of opportunities.slice(0, 2)) {
-    if (o.confidence < 0.8 || !maySpeak()) continue
-    spoke()
-    const suggestion = { id: uid('op'), kind: 'opportunity', bundle: obs.bundle, app: app.name, title: o.todo || o.what, why: o.why, quote: o.quote, context: text.slice(0, 6000), hash, actionMode: o.actionMode, opportunityType: o.type, status: 'suggested' }
-    card(suggestion)
-    if (opportunityMode(suggestion) === 'ui' && config.operations?.[obs.bundle] === 'auto' && config.autoTargets?.[obs.bundle]?.length) {
-      try {
-        const current = await inspect(obs.bundle)
-        const plan = await planAction({ goal: suggestion.title, page: current })
-        if (plan.step) { suggestion.plan = { ...plan, snapshot: digest(current) }; await executePlan(suggestion, true) }
-      } catch (e) { suggestion.executionMessage = e.message; changed() }
-    }
+  pages.set(obs.bundle, { hash, text, at: Date.now(), app: app.name, contextFile })
+  const decision = gate.ingest({ bundle: obs.bundle, app: app.name, kind: app.kind, title: obs.title || app.name, text, lines: obs.lines ?? [] })
+  if (decision.action === 'filter') noteFiltered(app.name)
+  if (decision.action === 'wait') {
+    for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.bundle === obs.bundle && c.hash && c.hash !== hash)) { cd.stale = true; cd.plan = null }
   }
+  changed()
 }
 
 /* ═════════════ 任务 ═════════════ */
@@ -282,9 +319,12 @@ async function onAction(a) {
       if (p.captureIntervalSec != null) patch.captureIntervalSec = Math.min(10, Math.max(1, Number(p.captureIntervalSec) || 2.5))
       for (const k of ['morningAt', 'wrapUpAt']) if (/^\d{2}:\d{2}$/.test(p[k] ?? '')) patch[k] = p[k]
       if (p.speakBudgetPerHour != null) patch.speakBudgetPerHour = Math.min(30, Math.max(1, Math.round(Number(p.speakBudgetPerHour) || 6)))
+      if (p.judgeBudgetPerHour != null) patch.judgeBudgetPerHour = Math.min(100, Math.max(1, Math.round(Number(p.judgeBudgetPerHour) || 20)))
+      if (p.judgeStableSec != null) patch.judgeStableSec = Math.min(30, Math.max(1, Number(p.judgeStableSec) || 4))
+      if (p.minNewChars != null) patch.minNewChars = Math.min(400, Math.max(8, Math.round(Number(p.minNewChars) || 40)))
       if (Array.isArray(p.materials)) patch.materials = p.materials.map(x => String(x).trim()).filter(Boolean)
       saveConfig(patch)
-      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', materials: '材料文件夹' })[k]).join('、')}`, verdict: 'remember' })
+      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹' })[k]).join('、')}`, verdict: 'remember' })
       break
     }
     case 'pause': {
@@ -317,10 +357,10 @@ function snapshot() {
     focus: live.focus, screenAccess: live.screenAccess,
     watch: { bundles: on, interval: config.captureIntervalSec, paused: isPaused || !live.eyes },
     apps: [...new Set([...Object.values(config.discoveredApps ?? {}), ...Object.keys(seenBundles)])].map(name => ({ name })).map(a => { const v = bundlesOf(a.name).map(b => config.apps[b]); return { name: a.name, operation: config.operations?.[bundlesOf(a.name)[0]] ?? 'off', autoTargets: config.autoTargets?.[bundlesOf(a.name)[0]] ?? [], state: v.includes('on') ? 'on' : v.includes('off') ? 'off' : 'unasked' } }),
-    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, materials: rawMaterials() },
+    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, judgeBudgetPerHour: config.judgeBudgetPerHour, judgeStableSec: config.judgeStableSec, minNewChars: config.minNewChars, materials: rawMaterials() },
     seeing: Date.now() - live.lastObserveAt < 10_000,
     working: live.working, thinking: live.thinking, lastTool: live.lastTool ?? '', nod: live.nod, nodText: live.nodText,
-    observedChanges: state.observedChanges ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
+    observedChanges: state.observedChanges ?? 0, filteredChanges: state.filteredChanges ?? 0, judgeCalls: state.judgeCalls ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
     tasks: state.tasks.slice(-40), wrapUpAt: config.wrapUpAt, home: HOME,
   }
 }
