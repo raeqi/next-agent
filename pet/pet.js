@@ -234,12 +234,12 @@ const closeBtn = c => h('button', { class: 'x', title: '先放着', onclick: () 
 const STATUS = { queued: '排队中', running: '正在执行', completed: '已完成', blocked: '已阻塞', failed: '执行失败', open: '未开始', done: '已完成', dropped: '不用了' }
 
 /* ── 其他视图 ── */
-const VERDICT = { ignore: ['忽略', 'v-ignore'], suspect: ['怀疑', 'v-suspect'], remember: ['记下', 'v-remember'], draft: ['起草', 'v-draft'], done: ['完成', 'v-done'], act: ['处理', 'v-draft'], private: ['没看', 'v-private'], speak: ['开口', 'v-speak'], learn: ['学到', 'v-learn'], error: ['出错', 'v-error'] }
+const VERDICT = { ignore: ['忽略', 'v-ignore'], filter: ['本地过滤', 'v-filter'], suspect: ['怀疑', 'v-suspect'], remember: ['记下', 'v-remember'], draft: ['起草', 'v-draft'], done: ['完成', 'v-done'], act: ['处理', 'v-draft'], private: ['没看', 'v-private'], speak: ['开口', 'v-speak'], learn: ['学到', 'v-learn'], error: ['出错', 'v-error'] }
 function insightView() {
   const n = v => S.insight.filter(e => e.verdict === v).length
   return h('div', { class: 'scroll' },
-    h('p', { class: 'intro' }, '只观察你允许的应用。页面文字发生变化后，判断是否值得帮助；有价值时提出建议。观察、准备结果和执行操作分别记录，操作遵守你设置的权限。'),
-    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['忽略', n('ignore')], ['记下', n('remember')], ['起草', n('draft')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
+    h('p', { class: 'intro' }, '只观察你允许的应用。时间、未读、滚动和过短文字在本地过滤，只累计次数；页面稳定后，才把新内容交给模型判断。'),
+    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['本地过滤', S.filteredChanges ?? 0], ['模型判断', S.judgeCalls ?? 0], ['忽略', n('ignore')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
     h('label', { class: 'tech' }, h('input', { type: 'checkbox', checked: showTech || null, onchange: e => { showTech = e.target.checked; localStorage.setItem('shiyi.tech', showTech ? '1' : '0'); render() } }), '显示技术细节（哪一层判断、用了哪个模型、花了多久）'),
     h('ol', { class: 'ins' }, [...S.insight].reverse().map(e => {
       const [label, cls] = VERDICT[e.verdict] ?? [e.verdict, '']
@@ -350,6 +350,7 @@ function settingsView() {
     row('明早时间', '「暂停到明早」用这个时间', h('input', { type: 'time', value: st.morningAt, onchange: e => set({ morningAt: e.target.value }) })),
     row('收尾时间', '每天这个时间汇总今天的任务', h('input', { type: 'time', value: st.wrapUpAt, onchange: e => set({ wrapUpAt: e.target.value }) })),
     row('每小时最多主动开口', '你主动点开的不算', h('select', { onchange: e => set({ speakBudgetPerHour: Number(e.target.value) }) }, [2, 4, 6, 10, 20].map(v => h('option', { value: v, selected: v === st.speakBudgetPerHour || null }, `${v} 次`)))),
+    row('每小时最多判断页面', `新内容满 ${st.minNewChars ?? 40} 个字、稳定 ${st.judgeStableSec ?? 4} 秒后才调用模型。本地过滤不占次数，开口次数另外算`, h('select', { onchange: e => set({ judgeBudgetPerHour: Number(e.target.value) }) }, [5, 10, 20, 40, 60].map(v => h('option', { value: v, selected: v === st.judgeBudgetPerHour || null }, `${v} 次`)))),
 
     h('h4', {}, '执行时能用什么'),
     row('材料文件夹', '准备结果时，拾遗只读地在这些地方找材料', null),

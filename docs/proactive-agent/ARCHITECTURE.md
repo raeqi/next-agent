@@ -16,7 +16,7 @@ native/Shiyi.swift 的 NSPanel + WKWebView 承载 pet/ 界面。原生端报告�
 
 store.mjs 持久化 config.apps（on/off）、discoveredApps、appNames；仅实际发现应用进入设置。perceive.mjs 把已知对话应用标成 chat、文档应用标成 doc，其余是 other。这只影响判断时的说法，不决定能不能观察。文档路径读取辅助函数已存在，但未接通通用观察主流程。
 
-main.mjs 将 OCR 按阅读顺序转换为文字，写 context/<bundle>.txt，比较指纹并限频调用 agent.judgeOpportunity。pages 保存内存快照。应用前台停留定时器独立于画面变化触发询问；只对允许应用运行，受冷却与打扰预算限制。
+main.mjs 将 OCR 按阅读顺序转换为文字，写 context/<bundle>.txt。页面变化先做本地比较：去掉时间、日期、纯数字、未读角标和过短碎片，滚动带回的已见行不算新内容。新内容不足配置字数（默认 40）不调用模型；够长则等页面稳定（默认 4 秒）后才交给 agent.judgeOpportunity，新增文字是判断焦点，整页仍作上下文。聊天应用只在会话区出现新消息时判断。自动判断另有每小时上限（默认 20，与开口预算分开）。pages 保存内存快照。应用前台停留定时器独立于画面变化触发询问；只对允许应用运行，受冷却与打扰预算限制。
 
 没有单独的聊天承诺台账，也不按某个应用的版式做兑现检测。页面里出现的后续事项和其他帮助机会一样，成为 opportunity 卡片。准备结果调用 reviewContext，写当前 shadow 工作目录下 <id>/看法.md。用户确认后的后台执行进入 tasks，由 executeTask 完成。
 
@@ -50,7 +50,7 @@ GET /debug/last 会返回原始 OCR。它默认不存在；只有 SHIYI_DEBUG=1 
 
 ## 验证
 
-`npm test` 覆盖模型配置、无 key 的演示模式、任务执行和本机接口鉴权。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy，并在 macOS 上按 `scripts/start-desktop.sh` 签名后执行 `codesign --verify --deep --strict`。
+`npm test` 覆盖模型配置、页面变化的本地过滤与判断限额、无 key 的演示模式、任务执行和本机接口鉴权。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy，并在 macOS 上按 `scripts/start-desktop.sh` 签名后执行 `codesign --verify --deep --strict`。
 
 真实模型分别验证机会判断、单步规划、工具计算交叉验证和 reviewContext 文件读取；独立 npm 运行时的模型连接与工具交付已验证。完整原生权限、实际填写、外部点击关闭、定时投递桌宠仍待验证。
 

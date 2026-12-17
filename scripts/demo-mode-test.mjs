@@ -31,14 +31,14 @@ async function snapshot() {
   await reader.cancel().catch(() => {})
   return JSON.parse(buf.split('\n').find(l => l.startsWith('data: ')).slice(6))
 }
-async function until(pred, label) {
+async function until(pred, label, tries = 40) {
   let last
-  for (let i = 0; i < 40; i++) {
+  for (let i = 0; i < tries; i++) {
     last = await snapshot()
     if (pred(last)) return last
     await new Promise(r => setTimeout(r, 100))
   }
-  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), tasks: last?.tasks }, null, 1)}\n${log.slice(-800)}`)
+  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), judgeCalls: last?.judgeCalls, filteredChanges: last?.filteredChanges, tasks: last?.tasks }, null, 1)}\n${log.slice(-800)}`)
 }
 function obs(lines) {
   return {
@@ -71,10 +71,26 @@ try {
 
   assert.equal((await post('/focus', { bundle: 'com.demo.notes', name: '备忘录' })).status, 200)
   assert.equal((await post('/action', { type: 'app-consent', app: '备忘录', choice: 'on' })).status, 200)
-  await post('/observe', obs(['本周进展', '产品评审已经开过']))
+  const page = ['本周进展', '产品评审已经开过']
+  const fresh = '下周给王总发竞品对比，待补定价数据。功能差异和交付节奏可以先写清楚，价格等确认后再补进要发出去的稿子。'
+  const later = '请把联调记录整理进周会纪要，失败的用例单独列出来，不要和已经通过的混在一起写，补上之前先问清楚。'
+  await post('/observe', obs(page))
   await until(s => s.observedChanges >= 1, '第一帧没有记下来')
-  await post('/observe', obs(['本周进展', '下周给王总发竞品对比，待补定价数据']))
-  const seen = await until(s => s.cards.some(c => c.kind === 'opportunity' && /竞品|王总/.test(`${c.title} ${c.why} ${c.quote}`)), '没有剧本建议')
+  for (const extra of ['14:32', '99+', '3分钟前']) await post('/observe', obs([...page, extra]))
+  const filtered = await until(s => s.filteredChanges >= 3, '纯噪声没有记成本地过滤')
+  assert.equal(filtered.judgeCalls, 0)
+  assert.equal(filtered.insight.filter(e => e.id === 'local-filter').length, 1)
+  assert.ok(filtered.insight.some(e => e.layer === '本地过滤' && /没有调用模型/.test(e.text)))
+  assert.equal((await post('/action', { type: 'settings', patch: { judgeBudgetPerHour: 1 } })).status, 200)
+  const tuned = await until(s => s.settings.judgeBudgetPerHour === 1, '判断上限没有写进设置')
+  assert.equal(tuned.settings.speakBudgetPerHour, 6)
+  await post('/observe', obs([...page, fresh]))
+  const seen = await until(s => s.cards.some(c => c.kind === 'opportunity' && /竞品|王总/.test(`${c.title} ${c.why} ${c.quote}`)), '没有剧本建议', 120)
+  assert.equal(seen.judgeCalls, 1)
+  assert.ok(seen.insight.some(e => e.layer === '模型判断'))
+  await post('/observe', obs([...page, fresh, later]))
+  const capped = await until(s => s.insight.some(e => /已达上限/.test(e.text)), '到上限后没有记下', 120)
+  assert.equal(capped.judgeCalls, 1)
   const card = seen.cards.find(c => c.kind === 'opportunity')
   assert.match(card.why, /你/)
   assert.equal(card.status, 'suggested')
