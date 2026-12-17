@@ -199,9 +199,9 @@ final class InputWatch {
 
     private func isZKey(_ event: CGEvent) -> Bool {
         if event.getIntegerValueField(.keyboardEventKeycode) == 6 { return true }
-        var length: UniCharCount = 0
+        var length = 0
         var buffer = [UniChar](repeating: 0, count: 4)
-        CGEventKeyboardGetUnicodeString(event, 4, &length, &buffer)
+        event.keyboardGetUnicodeString(maxStringLength: buffer.count, actualStringLength: &length, unicodeString: &buffer)
         return length == 1 && (buffer[0] == 122 || buffer[0] == 90)
     }
 
@@ -339,11 +339,11 @@ private func axRaw(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
 private func axString(_ element: AXUIElement, _ key: String) -> String { axRaw(element, key) as? String ?? "" }
 private func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
     guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-    return raw as AXUIElement
+    return raw as! AXUIElement
 }
 private func axCFValue(_ element: AXUIElement, _ key: String) -> AXValue? {
     guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-    return raw as AXValue
+    return raw as! AXValue
 }
 private func axChildren(_ element: AXUIElement) -> [AXUIElement] { axRaw(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 
