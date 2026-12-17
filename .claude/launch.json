@@ -2,10 +2,10 @@
   "version": "0.0.1",
   "configurations": [
     {
-      "name": "shiyi-desktop",
+      "name": "shiyi-daemon",
       "runtimeExecutable": "node",
-      "runtimeArgs": ["desktop/serve.mjs", "--port", "7799"],
-      "port": 7799
+      "runtimeArgs": ["daemon/main.mjs", "--no-pet", "--port", "18746"],
+      "port": 18746
     }
   ]
 }

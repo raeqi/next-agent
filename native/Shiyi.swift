@@ -1,6 +1,6 @@
 // 拾遗.app：浮在所有窗口上方的桌宠 + 「眼睛」（白名单应用，本机 OCR）。
 // 业务逻辑全部在本机 daemon（node daemon/main.mjs）里；这里只负责：
-//   1) 透明置顶小窗，加载 http://127.0.0.1:7801/pet/
+//   1) 透明置顶小窗，加载本机 daemon 的 /pet/（默认 http://127.0.0.1:18746）
 //   2) 按设置的间隔：前台应用在白名单里、没暂停 → 截该窗口 → Vision OCR → POST /observe
 //      白名单/间隔/暂停由桌宠页面从 daemon 读来再告诉这里；收到之前什么都不截（默认不看）
 //   3) 前台应用变化 → POST /focus（daemon 判断私密名单、更新桌宠状态）
@@ -10,8 +10,57 @@ import Cocoa
 import WebKit
 import Vision
 import ApplicationServices
+import ScreenCaptureKit
 
-let DAEMON = URL(string: ProcessInfo.processInfo.environment["SHIYI_URL"] ?? "http://127.0.0.1:7801")!
+struct DaemonLink {
+    var base: URL
+    var token: String
+}
+
+func shiyiHome() -> String {
+    let env = ProcessInfo.processInfo.environment["SHIYI_HOME"] ?? ""
+    if !env.isEmpty { return env }
+    return (NSHomeDirectory() as NSString).appendingPathComponent(".shiyi")
+}
+
+func jsonInt(_ value: Any?) -> Int? {
+    if let n = value as? Int { return n }
+    if let n = value as? NSNumber { return n.intValue }
+    return nil
+}
+
+/// 系统授予屏幕录制后会自己重启应用，启动参数会丢。端口和令牌从数据目录读。
+func readDaemonLink() -> DaemonLink {
+    var port = 18746
+    var token = ""
+    var haveFile = false
+    let home = shiyiHome() as NSString
+    let infoURL = URL(fileURLWithPath: home.appendingPathComponent("daemon.json"))
+    if let data = try? Data(contentsOf: infoURL),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        haveFile = true
+        if let p = jsonInt(obj["port"]), (1...65535).contains(p) { port = p }
+        token = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if !haveFile, let raw = ProcessInfo.processInfo.environment["SHIYI_URL"], !raw.isEmpty, let url = URL(string: raw), url.host != nil {
+        if token.isEmpty {
+            token = (ProcessInfo.processInfo.environment["SHIYI_TOKEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if token.isEmpty {
+            token = (try? String(contentsOfFile: home.appendingPathComponent("token"), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        return DaemonLink(base: url, token: token)
+    }
+    if token.isEmpty {
+        token = (ProcessInfo.processInfo.environment["SHIYI_TOKEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if token.isEmpty {
+        token = (try? String(contentsOfFile: home.appendingPathComponent("token"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+    return DaemonLink(base: URL(string: "http://127.0.0.1:\(port)")!, token: token)
+}
 
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -31,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var dragging = false
     var hover: Timer?
     var outsideMonitor: Any?
+    var daemon = readDaemonLink()
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let cfg = WKWebViewConfiguration()
@@ -69,9 +119,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
     }
 
-    func loadPet() { web.load(URLRequest(url: DAEMON.appendingPathComponent("pet/"))) }
+    func loadPet() {
+        daemon = readDaemonLink()
+        web.load(URLRequest(url: daemon.base.appendingPathComponent("pet/")))
+    }
 
-    // daemon 还没起来时，过 3 秒重试
+    // daemon 还没起来、或系统重启应用后连接文件刚写好：过 3 秒再读一次再连。
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { retry() }
     func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { retry() }
     func retry() { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.loadPet() } }
@@ -88,7 +141,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         panel.setFrame(NSRect(x: right - Double(size.width), y: bottom, width: size.width, height: size.height), display: true)
     }
 
-    /// 鼠标不在桌宠/气泡/面板上时，让点击穿透到下面的应用（比如微信的「发送」按钮）。
+    /// 鼠标不在桌宠、气泡或面板上时，让点击穿透到下面的应用。
     func updatePassThrough() {
         if dragging { panel.ignoresMouseEvents = false; return }
         let m = NSEvent.mouseLocation, f = panel.frame
@@ -124,7 +177,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
             if iv != interval { interval = iv; restartTimer() }
             lastHash = 0
         }
-        if body["focus"] as? Bool == true { NSApp.activate(ignoringOtherApps: true); panel.makeKey() }
+        if body["focus"] as? Bool == true { NSApp.activate(); panel.makeKey() }
         if body["quit"] as? Bool == true { NSApp.terminate(nil) }
     }
 
@@ -142,39 +195,59 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     func tick() {
         guard eyesOn, !busy, let app = NSWorkspace.shared.frontmostApplication,
               let bid = app.bundleIdentifier, watchBundles.contains(bid) else { return }
+        // 没有屏幕录制权限时不截图；启动时已经请求过一次。
         guard CGPreflightScreenCaptureAccess() else { return }
-        guard let (wid, bounds) = mainWindow(pid: app.processIdentifier) else { return }
-        guard let img = CGWindowListCreateImage(.null, .optionIncludingWindow, wid, [.boundsIgnoreFraming, .bestResolution]) else { return }
-        let h = fingerprint(img)
-        if h == lastHash { return }   // 画面没变，不 OCR
-        lastHash = h
         busy = true
-        DispatchQueue.global(qos: .utility).async {
-            let lines = self.ocr(img)
-            self.busy = false
-            self.post("observe", [
-                "app": app.localizedName ?? bid, "bundle": bid,
-                "window": ["w": bounds.width, "h": bounds.height],
-                "image": ["w": img.width, "h": img.height],
-                "lines": lines,
-            ])
+        let pid = app.processIdentifier
+        let name = app.localizedName ?? bid
+        Task {
+            let shot = await self.captureMainWindow(pid: pid)
+            var hash: UInt64 = 0
+            var lines: [[String: Any]] = []
+            if let shot {
+                hash = self.fingerprint(shot.image)
+                if hash != self.lastHash { lines = self.ocr(shot.image) }
+            }
+            let changed = shot != nil && hash != self.lastHash
+            DispatchQueue.main.async {
+                self.busy = false
+                guard changed, let shot else { return }
+                self.lastHash = hash
+                self.post("observe", [
+                    "app": name, "bundle": bid,
+                    "window": ["w": shot.bounds.width, "h": shot.bounds.height],
+                    "image": ["w": shot.image.width, "h": shot.image.height],
+                    "lines": lines,
+                ])
+            }
         }
     }
 
-    /// 该进程在屏幕上的最大普通窗口。
-    func mainWindow(pid: pid_t) -> (CGWindowID, CGRect)? {
-        guard let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID) as? [[String: Any]] else { return nil }
-        var best: (CGWindowID, CGRect)?
-        for w in list {
-            guard (w[kCGWindowOwnerPID as String] as? pid_t) == pid,
-                  (w[kCGWindowLayer as String] as? Int) == 0,
-                  let id = w[kCGWindowNumber as String] as? CGWindowID,
-                  let b = w[kCGWindowBounds as String] as? [String: Any],
-                  let r = CGRect(dictionaryRepresentation: b as CFDictionary),
-                  r.width > 400, r.height > 300 else { continue }
-            if best == nil || r.width * r.height > best!.1.width * best!.1.height { best = (id, r) }
+    /// 该进程在屏幕上的最大普通窗口。没有权限或没有合适窗口时返回 nil。
+    func captureMainWindow(pid: pid_t) async -> (image: CGImage, bounds: CGRect)? {
+        let content: SCShareableContent
+        do {
+            content = try await SCShareableContent.excludingDesktopWindows(true, onScreenWindowsOnly: true)
+        } catch {
+            return nil
         }
-        return best
+        let candidates = content.windows.filter { w in
+            w.owningApplication?.processID == pid && w.windowLayer == 0 && w.frame.width > 400 && w.frame.height > 300
+        }
+        guard let window = candidates.max(by: { $0.frame.width * $0.frame.height < $1.frame.width * $1.frame.height }) else { return nil }
+        let filter = SCContentFilter(desktopIndependentWindow: window)
+        let config = SCStreamConfiguration()
+        let scale = await MainActor.run { screenScale(for: window.frame) }
+        config.width = max(1, Int((window.frame.width * scale).rounded()))
+        config.height = max(1, Int((window.frame.height * scale).rounded()))
+        config.showsCursor = false
+        config.capturesAudio = false
+        do {
+            let image = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: config)
+            return (image, window.frame)
+        } catch {
+            return nil
+        }
     }
 
     /// 32×32 灰度缩略图的粗指纹，用来跳过没变化的画面。
@@ -206,9 +279,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func post(_ path: String, _ body: [String: Any]) {
-        var req = URLRequest(url: DAEMON.appendingPathComponent(path))
+        daemon = readDaemonLink()
+        var req = URLRequest(url: daemon.base.appendingPathComponent(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
+        if !daemon.token.isEmpty { req.setValue(daemon.token, forHTTPHeaderField: "X-Shiyi-Token") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         URLSession.shared.dataTask(with: req).resume()
     }
@@ -258,6 +333,13 @@ if CommandLine.arguments.count >= 3, CommandLine.arguments[1] == "--ocr" {
     let data = try! JSONSerialization.data(withJSONObject: ["image": ["w": cg.width, "h": cg.height], "lines": lines], options: [.sortedKeys])
     FileHandle.standardOutput.write(data)
     exit(0)
+}
+
+/// 窗口所在屏幕的像素倍率。必须在主线程读 NSScreen。
+func screenScale(for frame: CGRect) -> CGFloat {
+    let center = CGPoint(x: frame.midX, y: frame.midY)
+    let screen = NSScreen.screens.first { $0.frame.contains(center) } ?? NSScreen.main
+    return screen?.backingScaleFactor ?? 2
 }
 
 let app = NSApplication.shared

@@ -1,4 +1,4 @@
-// 没有真实模型时的剧本。判断、起草和后台任务都走同一条产品路径，只是回复事先写好。
+// 没有真实模型时的剧本。判断和后台任务都走同一条产品路径，只是回复事先写好。
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join, resolve, relative } from 'node:path'
 
@@ -23,9 +23,10 @@ function quoted(text) {
 }
 
 function pageBody(prompt) {
-  const marker = prompt.includes('内容（可能截断）：') ? '内容（可能截断）：' : '最近的聊天（me=用户本人，other=对方）：'
+  const markers = ['内容（可能截断）：', '页面文字（按阅读顺序，不保证能分清说话人）：', '最近的聊天（me=用户本人，other=对方）：']
+  const marker = markers.find(m => prompt.includes(m)) || markers[0]
   const chunk = prompt.split(marker)[1] || ''
-  return chunk.split('\nactionMode:')[0].split('\n用户最近还在做：')[0].trim()
+  return chunk.split('\nactionMode:')[0].split('\n上一屏还有：')[0].split('\n用户最近还在做：')[0].trim()
 }
 
 function clip(text, n = 42) {
@@ -62,35 +63,6 @@ function opportunity(prompt) {
     todo: todoFrom(quote), what: '待交材料', quote,
     why: `你在页面里写了「${clip(quote)}」。我可以先按这句起草，页面上还没写明的数字单独标出来。`,
   })
-}
-
-function commitment(prompt) {
-  const bits = quoted(prompt)
-  const quote = bits.at(-1) || ''
-  const request = bits.length > 1 ? bits[0] : ''
-  const hit = /好的|收到|没问题|我来|发给|整理|对比|下周|明天/.test(quote)
-  if (!hit) return { commitment: false, confidence: 0.2, why: '这句更像当场的回应，还看不出你答应了之后要交的东西。' }
-  return {
-    commitment: true, confidence: 0.9, draftable: true, kind: 'deliverable',
-    to: '对方', what: todoFrom(request || quote), todo: todoFrom(request || quote),
-    due: null, dueText: /下周|明天/.test(quote + request) ? (quote.match(/下周|明天/) || [''])[0] : '',
-    why: `你接了「${clip(request || quote)}」，这件事可以先起草，等你过目后再发出去。`,
-  }
-}
-
-function parseTask(prompt) {
-  const text = quoted(prompt)[0] || '这件事'
-  return { to: '', what: clip(text, 24), todo: todoFrom(text), kind: 'deliverable', due: null, dueText: '', draftable: true }
-}
-
-function judgeRule(prompt) {
-  const reason = quoted(prompt)[0] || ''
-  const reusable = /以后|总是|不要|别再|统一|都要|每次/.test(reason)
-  return {
-    reusable,
-    rule: reusable ? reason.replace(/[。！!]$/, '') : '',
-    scope: reusable ? '以后同类草稿' : '',
-  }
 }
 
 function plan(prompt) {
@@ -155,20 +127,6 @@ function taskFiles(cwd, prompt) {
   return `写好了「${clip(task, 30)}」的结论，定价按页面所说留空。`
 }
 
-function draftFiles(cwd, prompt) {
-  const id = folder(prompt)
-  const bits = quoted(prompt)
-  const quote = bits.find(s => /下周|竞品|发给|整理|对比/.test(s)) || bits[0] || '这件事'
-  const needsNumber = /定价|待补|价格/.test(prompt + quote)
-  if (needsNumber) {
-    writeUnder(cwd, id, '缺什么.txt', '定价用哪一版数字？页面里只写了待补，没有具体价格。')
-    writeUnder(cwd, id, '竞品对比.md', `# 竞品对比\n\n- 功能差异：按「${clip(quote, 40)}」先列结构。\n- 交付节奏：待你确认。\n- 定价：页面写明待补，这里留空。\n`)
-    return '草稿里先留出定价，并写了一条要问你的问题。'
-  }
-  writeUnder(cwd, id, '消息.txt', '我先把要发的内容按页面原话收成一段，你看过可以直接贴出去。')
-  return '按页面原话写好了一段可以直接发的回复。'
-}
-
 function reviewFile(cwd, prompt) {
   const id = folder(prompt)
   const source = readMentioned(prompt)
@@ -185,37 +143,11 @@ function reviewFile(cwd, prompt) {
   return '看过这一页，先处理原文里点名要交的那一句。'
 }
 
-function verifyFile(cwd, prompt) {
-  const id = folder(prompt)
-  writeUnder(cwd, id, '核对.md', '没有发现问题')
-  return '对过页面里的具体说法，没有发现能用材料推翻的数字。'
-}
-
 function reply(cwd, prompt) {
   if (prompt.includes('任务状态.json')) return taskFiles(cwd, prompt)
-  if (prompt.includes('核对.md')) return verifyFile(cwd, prompt)
   if (prompt.includes('看法.md')) return reviewFile(cwd, prompt)
-  if (prompt.includes('用户补充的信息')) {
-    const id = folder(prompt)
-    const info = quoted(prompt).at(-1) || '已补充'
-    if (id) {
-      writeUnder(cwd, id, '消息.txt', `定价按你补充的「${clip(info, 40)}」写上了，你看过就可以发。`)
-      writeUnder(cwd, id, '缺什么.txt', '')
-    }
-    return '补上的信息已经写进草稿。'
-  }
-  if (prompt.includes('用户的意见')) {
-    const id = folder(prompt)
-    const reason = quoted(prompt)[0] || '按你的意见'
-    if (id) writeUnder(cwd, id, '消息.txt', `按你的意见改了一版：${clip(reason, 40)}`)
-    return '按你的意见改好了这一版。'
-  }
   if (prompt.includes('桌面操作规划器')) return JSON.stringify(plan(prompt))
   if (prompt.includes('"opportunities"')) return JSON.stringify(opportunity(prompt))
-  if (prompt.includes('用户直接交给你一件事') && !prompt.includes('消息.txt')) return JSON.stringify(parseTask(prompt))
-  if (prompt.includes('"commitment"')) return JSON.stringify(commitment(prompt))
-  if (prompt.includes('"reusable"')) return JSON.stringify(judgeRule(prompt))
-  if (prompt.includes('消息.txt')) return draftFiles(cwd, prompt)
   return '我看过了。这一步没有足够的页面原文，先不编造结论。'
 }
 

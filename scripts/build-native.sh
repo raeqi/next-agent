@@ -1,5 +1,5 @@
 #!/bin/sh
-# 构建 native/build/Shiyi.app（拾遗桌宠 + 微信眼睛）。需要 Xcode Command Line Tools。
+# 构建 native/build/Shiyi.app（拾遗桌宠 + 屏幕观察）。需要 Xcode Command Line Tools。
 set -e
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
 APP="${SHIYI_BUILD_APP:-$ROOT/native/build/Shiyi.app}"
@@ -20,8 +20,11 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
 </dict></plist>
 PLIST
-swiftc -O -o "$APP/Contents/MacOS/Shiyi" "$ROOT/native/Shiyi.swift" \
-  -framework Cocoa -framework WebKit -framework Vision
+# 部署目标 macOS 14：窗口截图用 ScreenCaptureKit，不再用 macOS 15 已移除的 CGWindowListCreateImage。
+ARCH=$(uname -m)
+swiftc -O -target "${ARCH}-apple-macosx14.0" \
+  -o "$APP/Contents/MacOS/Shiyi" "$ROOT/native/Shiyi.swift" \
+  -framework Cocoa -framework WebKit -framework Vision -framework ScreenCaptureKit
 xattr -cr "$APP"
-codesign --force --sign - --identifier com.raeqi.shiyi "$APP"
+sh "$ROOT/scripts/sign-shiyi.sh" "$APP"
 echo "✅ $APP"

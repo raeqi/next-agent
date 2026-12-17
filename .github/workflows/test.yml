@@ -1,0 +1,56 @@
+name: test
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      - run: node scripts/action-policy-test.mjs
+
+  native:
+    name: compile pet
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build, sign, and verify
+        env:
+          SHIYI_NATIVE_APP: ${{ runner.temp }}/Shiyi.app
+          SHIYI_HOME: ${{ runner.temp }}/shiyi-home
+          SHIYI_KEYCHAIN: ${{ runner.temp }}/shiyi.keychain-db
+          SHIYI_KEYCHAIN_PASSWORD: shiyi-ci-keychain
+        run: |
+          set -eu
+          security create-keychain -p "$SHIYI_KEYCHAIN_PASSWORD" "$SHIYI_KEYCHAIN"
+          security set-keychain-settings -lut 21600 "$SHIYI_KEYCHAIN"
+          security unlock-keychain -p "$SHIYI_KEYCHAIN_PASSWORD" "$SHIYI_KEYCHAIN"
+          cleanup() { security delete-keychain "$SHIYI_KEYCHAIN" || true; }
+          trap cleanup EXIT
+          sh scripts/start-desktop.sh --build-only
+          test ! -e "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          test -f "$SHIYI_HOME/source.sha256"
+          codesign --verify --deep --strict "$SHIYI_NATIVE_APP"
+          req() { codesign -d -r- "$1" 2>&1 | awk -F 'designated => ' '/designated =>/{print $2}'; }
+          REQ1=$(req "$SHIYI_NATIVE_APP")
+          test -n "$REQ1"
+          echo "$REQ1" | grep -q certificate
+          printf '\n// ci rebuild marker\n' >> native/Shiyi.swift
+          rm -f "$SHIYI_HOME/source.sha256"
+          rm -rf "$SHIYI_NATIVE_APP"
+          sh scripts/start-desktop.sh --build-only
+          REQ2=$(req "$SHIYI_NATIVE_APP")
+          test "$REQ1" = "$REQ2"
+          codesign --verify --deep --strict "$SHIYI_NATIVE_APP"
+          printf 'stale\n' > "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          sh scripts/start-desktop.sh --build-only
+          test ! -e "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          codesign --verify --deep --strict "$SHIYI_NATIVE_APP"

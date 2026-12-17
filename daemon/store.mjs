@@ -22,12 +22,6 @@ const DEFAULT_CONFIG = {
   captureIntervalSec: 2.5,
   // 暂停到这个时间（ISO），空 = 没暂停
   pauseUntil: '',
-  // 你在 Slack / Discord / Teams 这类「名字在上面」的应用里显示的名字，用来认出哪句是你说的
-  myNames: [],
-  // 已允许应用里不看的会话（会话名包含即跳过）
-  ignoreConvs: [],
-  // 微信左侧导航栏 + 会话列表的宽度（pt）；聊天区从这里开始
-  wechatListWidth: 0,
   morningAt: '09:00',
   wrapUpAt: '18:30',
   triageModel: activeModels().triageModel,
@@ -39,7 +33,8 @@ const DEFAULT_CONFIG = {
 const CONFIG_PATH = join(HOME, 'config.json')
 if (!existsSync(CONFIG_PATH)) writeFileSync(CONFIG_PATH, JSON.stringify(DEFAULT_CONFIG, null, 2))
 const rawConfig = { ...DEFAULT_CONFIG, ...JSON.parse(readFileSync(CONFIG_PATH, 'utf8')) }
-delete rawConfig.privateApps   // 有了白名单，私密应用名单不再需要
+delete rawConfig.privateApps
+delete rawConfig.wechatListWidth
 const expand = c => ({ ...c, ...activeModels(), materials: c.materials.map(p => p.replace(/^~/, homedir())) })
 export const config = expand(rawConfig)
 export const rawMaterials = () => rawConfig.materials
@@ -51,21 +46,20 @@ export function saveConfig(patch) {
 }
 
 /**
- * 拾遗适配了版式的应用（能分清谁说的）。只有这些会被问「要不要看」。
- * family：bubble = 对方靠左、你靠右（微信式）；named = 消息都靠左、上方写发送人名字（Slack 式，需要知道你的名字）。
- * 识别优先按 bundle id，其次按应用名。
+ * 认识这些应用，只是为了给它们一个稳定的名字，并在判断时知道这是对话。
+ * 没列在这里的应用一样可以观察，名字用系统给的。
  */
 const APP_LIST = [
-  { name: '微信', family: 'bubble', bundles: ['com.tencent.xinWeChat', 'com.tencent.WeChat'], names: ['微信', 'WeChat'] },
-  { name: '飞书', family: 'bubble', bundles: ['com.electron.lark', 'com.bytedance.lark', 'com.larksuite.lark'], names: ['飞书', 'Feishu', 'Lark'] },
-  { name: '钉钉', family: 'bubble', bundles: ['com.alibaba.DingTalkMac', 'com.dingtalk.mac'], names: ['钉钉', 'DingTalk'] },
-  { name: '企业微信', family: 'bubble', bundles: ['com.tencent.WeWorkMac'], names: ['企业微信', 'WeCom', 'WeWork'] },
-  { name: '信息', family: 'bubble', bundles: ['com.apple.MobileSMS'], names: ['信息', 'Messages'] },
-  { name: 'Telegram', family: 'bubble', bundles: ['ru.keepcoder.Telegram', 'org.telegram.desktop'], names: ['Telegram'] },
-  { name: 'WhatsApp', family: 'bubble', bundles: ['net.whatsapp.WhatsApp', 'desktop.WhatsApp'], names: ['WhatsApp'] },
-  { name: 'Slack', family: 'named', bundles: ['com.tinyspeck.slackmacgap'], names: ['Slack'] },
-  { name: 'Discord', family: 'named', bundles: ['com.hnc.Discord'], names: ['Discord'] },
-  { name: 'Teams', family: 'named', bundles: ['com.microsoft.teams2', 'com.microsoft.teams'], names: ['Microsoft Teams', 'Teams'] },
+  { name: '微信', bundles: ['com.tencent.xinWeChat', 'com.tencent.WeChat'], names: ['微信', 'WeChat'] },
+  { name: '飞书', bundles: ['com.electron.lark', 'com.bytedance.lark', 'com.larksuite.lark'], names: ['飞书', 'Feishu', 'Lark'] },
+  { name: '钉钉', bundles: ['com.alibaba.DingTalkMac', 'com.dingtalk.mac'], names: ['钉钉', 'DingTalk'] },
+  { name: '企业微信', bundles: ['com.tencent.WeWorkMac'], names: ['企业微信', 'WeCom', 'WeWork'] },
+  { name: '信息', bundles: ['com.apple.MobileSMS'], names: ['信息', 'Messages'] },
+  { name: 'Telegram', bundles: ['ru.keepcoder.Telegram', 'org.telegram.desktop'], names: ['Telegram'] },
+  { name: 'WhatsApp', bundles: ['net.whatsapp.WhatsApp', 'desktop.WhatsApp'], names: ['WhatsApp'] },
+  { name: 'Slack', bundles: ['com.tinyspeck.slackmacgap'], names: ['Slack'] },
+  { name: 'Discord', bundles: ['com.hnc.Discord'], names: ['Discord'] },
+  { name: 'Teams', bundles: ['com.microsoft.teams2', 'com.microsoft.teams'], names: ['Microsoft Teams', 'Teams'] },
 ]
 export const APPS = APP_LIST
 /** 按 bundle id（或应用名）找到适配记录。 */
@@ -81,16 +75,28 @@ export const paused = () => !!config.pauseUntil && new Date(config.pauseUntil) >
 
 const STATE_PATH = join(HOME, 'state.json')
 const EMPTY = {
-  commitments: [],   // {id, conv, to, what, quote, due, dueText, at, status:'open'|'drafting'|'ready'|'sent'|'done'|'dropped', draft?, speakAt?, spoken?}
-  cards: [],         // {id, kind, title, why, quote?, message?, docs?[], missing?, commitmentId?, rule?, actions[], at}
+  tasks: [],         // 直接交办或从建议转来的任务
+  cards: [],         // {id, kind, title, why, quote?, taskId?, rule?, at}
   rules: [],         // {id, text, learnedFrom, at, enabled}
   insight: [],       // {at, src, text, verdict, layer?, cost?}
-  seen: {},          // conv → [规范化消息 key]
-  seenCount: 0,      // 看到过的新消息总数
+  seen: {},
+  seenCount: 0,
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
 }
-export const state = existsSync(STATE_PATH) ? { ...EMPTY, ...JSON.parse(readFileSync(STATE_PATH, 'utf8')) } : structuredClone(EMPTY)
+function loadState() {
+  if (!existsSync(STATE_PATH)) return structuredClone(EMPTY)
+  const raw = JSON.parse(readFileSync(STATE_PATH, 'utf8'))
+  const legacy = Array.isArray(raw.commitments) ? raw.commitments : []
+  const tasks = Array.isArray(raw.tasks) ? raw.tasks : legacy.filter(c => c.source === 'manual' || c.source === 'suggestion' || c.resultFiles || ['queued', 'running', 'completed', 'blocked', 'failed'].includes(c.status))
+  const cards = (Array.isArray(raw.cards) ? raw.cards : [])
+    .filter(c => c.kind !== 'commitment')
+    .map(c => c.commitmentId && !c.taskId ? { ...c, taskId: c.commitmentId } : c)
+  const next = { ...EMPTY, ...raw, tasks, cards }
+  delete next.commitments
+  return next
+}
+export const state = loadState()
 
 // 运行时（不持久）
 export const live = { eyes: true, focus: { bundle: '', name: '' }, screenAccess: true, working: 0, thinking: 0, lastObserveAt: 0, nod: 0, nodText: '', currentConv: '' }
