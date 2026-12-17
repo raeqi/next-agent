@@ -8,6 +8,7 @@ import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
 import { state, live, config, saveConfig, APPS, findApp, appName, watching, paused, rawMaterials, WS, HOME, subscribe, changed, save, insight, card, dropCard, maySpeak, spoke, mayJudge, judged, hm, ymd, uid } from './store.mjs'
 import { signalHooks, SIGNAL_LABEL } from './signals.mjs'
+import { noteQuiet, summarizeQuiet } from './insight-quiet.mjs'
 import { effect, rowOf, addCount, resetFeedback, feedbackNotes, OPPORTUNITY_LABEL } from './feedback.mjs'
 import { DEMO_NOTICE, isDemoMode } from '../bridge/model-config.mjs'
 import { opportunityMode } from '../pet/action-policy.mjs'
@@ -51,30 +52,25 @@ setInterval(() => {
   card({ id: uid('dwell'), kind: 'opportunity', bundle, app: page.app, title: `要我帮你看看「${page.app}」当前页面吗？`, why: '你已在这个应用停留超过两分钟。这不代表遇到困难，如果需要，我可以整理要点、解释内容或看看下一步怎么做。', context: page.text.slice(0, 6000), status: 'suggested', dwell: true })
 }, 20000)
 
-function upsertInsight(entry) {
-  state.insight = state.insight.filter(e => e.id !== entry.id)
-  insight(entry)
+function rememberQuiet(event) {
+  state.quiet ??= { buckets: {}, log: [] }
+  noteQuiet(state.quiet, { ...event, now: Date.now(), at: hm() })
+  changed()
 }
-function noteFiltered(appName) {
+function noteFiltered(app) {
   state.filteredChanges = (state.filteredChanges ?? 0) + 1
-  upsertInsight({
-    id: 'local-filter', src: appName, verdict: 'filter', layer: '本地过滤',
-    text: `已在本地过滤 ${state.filteredChanges} 次无实质变化（时间、未读、滚动或过短文字），没有调用模型`,
-  })
+  rememberQuiet({ app, kind: 'filtered', layer: '本地过滤', text: '时间、未读、滚动或过短文字，没有调用模型' })
 }
-function noteCapped(appName) {
-  upsertInsight({
-    id: 'judge-cap', src: appName, verdict: 'filter', layer: '本地过滤',
+function noteCapped(app) {
+  rememberQuiet({
+    app, kind: 'capped', layer: '本地过滤',
     text: `这一小时的页面判断已达上限（${config.judgeBudgetPerHour} 次），后来的变化先记在本地，不再调用模型`,
   })
 }
-function noteUnsignaled(appName, via) {
+function noteUnsignaled(app, via) {
   state.unsignaledChanges = (state.unsignaledChanges ?? 0) + 1
   const reason = via === 'suppressed' ? '这类建议已暂停' : via === 'weak' ? '信号还不够强' : '没有明确信号'
-  upsertInsight({
-    id: 'local-nosignal', src: appName, verdict: 'filter', layer: '本地无信号',
-    text: `已有 ${state.unsignaledChanges} 次新内容未交给模型（最近一次：${reason}）`,
-  })
+  rememberQuiet({ app, kind: 'unsignaled', layer: '本地无信号', text: reason })
 }
 
 function settle(cd, event) {
@@ -130,13 +126,12 @@ async function judgeObserved(payload) {
   })
   if (config.apps[payload.bundle] !== 'on' || !live.eyes || paused()) return
   const signalText = signals.map(s => SIGNAL_LABEL[s.type] || s.type).join('、')
-  insight({
-    src: payload.app,
-    text: opportunities.length ? '页面变化已分析，正在筛选建议' : '已分析页面变化，暂未发现明确的帮助机会',
-    verdict: opportunities.length ? 'remember' : 'ignore',
-    layer: payload.via === 'fallback' ? '模型判断 · 长文回看' : '模型判断',
-    signals: signalText,
-  })
+  const layer = payload.via === 'fallback' ? '模型判断 · 长文回看' : '模型判断'
+  if (!opportunities.length) {
+    rememberQuiet({ app: payload.app, kind: 'judged', layer, signals: signalText, text: '已分析页面变化，暂未发现明确的帮助机会' })
+    return
+  }
+  insight({ src: payload.app, text: '页面变化已分析，正在筛选建议', verdict: 'remember', layer, signals: signalText })
   for (const o of opportunities.slice(0, 2)) {
     const fx = effect(rowOf(state.feedback, payload.bundle, o.type))
     if (fx.suppressed || !(o.confidence >= fx.confidence) || !maySpeak()) continue
@@ -441,6 +436,7 @@ function snapshot() {
     seeing: Date.now() - live.lastObserveAt < 10_000,
     working: live.working, thinking: live.thinking, lastTool: live.lastTool ?? '', nod: live.nod, nodText: live.nodText,
     observedChanges: state.observedChanges ?? 0, filteredChanges: state.filteredChanges ?? 0, unsignaledChanges: state.unsignaledChanges ?? 0, judgeCalls: state.judgeCalls ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
+    quietSummary: summarizeQuiet(state.quiet, Date.now()), quietLog: state.quiet?.log ?? [],
     feedbackNotes: feedbackNotes(state.feedback),
     tasks: state.tasks.slice(-40), wrapUpAt: config.wrapUpAt, home: HOME,
   }

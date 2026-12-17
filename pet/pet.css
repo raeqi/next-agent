@@ -120,6 +120,10 @@ button { font: inherit; color: inherit; cursor: pointer; }
 .feedback-notes .note span { flex: 1; }
 .ins { list-style: none; margin: 0; padding: 0; display: flex; flex-direction: column; gap: 6px; }
 .ins li { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 7px 10px; font-size: 12px; }
+.ins-quiet summary { cursor: pointer; color: var(--ink-2); }
+.ins-quiet summary:hover { color: var(--ink); }
+.quiet-apps { list-style: disc; margin: 6px 0 0; padding-left: 18px; }
+.quiet-apps li { background: none; border: 0; padding: 1px 0; color: var(--ink-2); border-radius: 0; }
 .ins-top { display: flex; gap: 6px; align-items: center; font-size: 11.5px; }
 .src { flex: 1; color: var(--ink-2); } .at { color: var(--ink-3); }
 .cost { font: 10.5px var(--mono); color: var(--ink-3); margin-top: 2px; }

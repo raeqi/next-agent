@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDemoMode, modelConfig } from '../bridge/model-config.mjs'
+import { QUIET_LOG_CAP } from './insight-quiet.mjs'
 import { homedir } from 'node:os'
 
 export const HOME = process.env.SHIYI_HOME ?? join(homedir(), '.shiyi')
@@ -96,6 +97,7 @@ const EMPTY = {
   judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
   feedback: {},       // bundle → 建议类型 → {shown, accepted, dismissed, ignored, app}
   fallbackAt: {},     // bundle → 上次长文回看的时间戳
+  quiet: { buckets: {}, log: [] }, // 过去一小时没开口的观察；log 有上限
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
 }
@@ -107,7 +109,10 @@ function loadState() {
   const cards = (Array.isArray(raw.cards) ? raw.cards : [])
     .filter(c => c.kind !== 'commitment')
     .map(c => c.commitmentId && !c.taskId ? { ...c, taskId: c.commitmentId } : c)
-  const next = { ...EMPTY, ...raw, tasks, cards }
+  const quiet = raw.quiet?.buckets
+    ? { buckets: raw.quiet.buckets, log: Array.isArray(raw.quiet.log) ? raw.quiet.log.slice(-QUIET_LOG_CAP) : [] }
+    : { buckets: {}, log: [] }
+  const next = { ...EMPTY, ...raw, tasks, cards, quiet }
   delete next.commitments
   return next
 }
@@ -121,6 +126,7 @@ export function save() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     state.insight = state.insight.slice(-400)
+    if (state.quiet?.log?.length > QUIET_LOG_CAP) state.quiet.log = state.quiet.log.slice(-QUIET_LOG_CAP)
     writeFileSync(STATE_PATH + '.tmp', JSON.stringify(state, null, 1))
     renameSync(STATE_PATH + '.tmp', STATE_PATH)
   }, 200)

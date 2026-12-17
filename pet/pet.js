@@ -235,21 +235,42 @@ const STATUS = { queued: '排队中', running: '正在执行', completed: '已�
 
 /* ── 其他视图 ── */
 const VERDICT = { ignore: ['忽略', 'v-ignore'], filter: ['本地过滤', 'v-filter'], suspect: ['怀疑', 'v-suspect'], remember: ['记下', 'v-remember'], draft: ['起草', 'v-draft'], done: ['完成', 'v-done'], act: ['处理', 'v-draft'], private: ['没看', 'v-private'], speak: ['开口', 'v-speak'], learn: ['学到', 'v-learn'], error: ['出错', 'v-error'] }
+const QUIET_VERDICT = new Set(['ignore', 'filter'])
+const QUIET_KIND = { filtered: ['本地过滤', 'v-filter'], unsignaled: ['无信号', 'v-filter'], judged: ['忽略', 'v-ignore'], capped: ['已达上限', 'v-filter'] }
+let quietOpen = false
+function insightEntry(e) {
+  const [label, cls] = VERDICT[e.verdict] ?? [e.verdict, '']
+  const detail = [e.layer, e.signals ? `信号：${e.signals}` : '', e.cost].filter(Boolean).join(' · ')
+  return h('li', {}, h('div', { class: 'ins-top' }, h('span', { class: `verdict ${cls}` }, label), h('span', { class: 'src' }, e.src), h('span', { class: 'at' }, e.at)),
+    h('div', {}, e.text), showTech && detail ? h('div', { class: 'cost' }, detail) : null)
+}
+function quietEntry(e) {
+  const [label, cls] = QUIET_KIND[e.kind] ?? [e.kind, '']
+  const detail = [e.layer, e.signals ? `信号：${e.signals}` : ''].filter(Boolean).join(' · ')
+  return h('li', {}, h('div', { class: 'ins-top' }, h('span', { class: `verdict ${cls}` }, label), h('span', { class: 'src' }, e.app), h('span', { class: 'at' }, e.at)),
+    h('div', {}, e.text), detail ? h('div', { class: 'cost' }, detail) : null)
+}
 function insightView() {
   const n = v => S.insight.filter(e => e.verdict === v).length
+  const summary = S.quietSummary
+  const actionable = S.insight.filter(e => !QUIET_VERDICT.has(e.verdict))
+  const folded = S.insight.filter(e => QUIET_VERDICT.has(e.verdict))
   return h('div', { class: 'scroll' },
-    h('p', { class: 'intro' }, '只观察你允许的应用。时间、未读、滚动和过短文字在本地过滤。没有报错、点名、截止时间或没填完的必填项时，默认不调用模型。'),
-    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['本地过滤', S.filteredChanges ?? 0], ['本地无信号', S.unsignaledChanges ?? 0], ['模型判断', S.judgeCalls ?? 0], ['忽略', n('ignore')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
+    h('p', { class: 'intro' }, '只观察你允许的应用。时间、未读、滚动和过短文字在本地过滤。没有报错、点名、截止时间或没填完的必填项时，默认不调用模型。没开口的观察收成过去一小时的一条汇总。'),
+    h('div', { class: 'stats' }, [['页面变化', S.observedChanges ?? 0], ['本地过滤', S.filteredChanges ?? 0], ['本地无信号', S.unsignaledChanges ?? 0], ['模型判断', S.judgeCalls ?? 0], ['忽略', summary?.judged ?? n('ignore')], ['开口', n('speak')]].map(([l, v]) => h('div', {}, h('b', {}, v), h('small', {}, l)))),
     (S.feedbackNotes || []).length ? h('div', { class: 'feedback-notes' },
-      S.feedbackNotes.map(n => h('div', { class: 'note' }, h('span', {}, n.text), h('button', { class: 'link', onclick: () => act({ type: 'feedback-reset', bundle: n.bundle, opportunityType: n.type }) }, '恢复'))),
+      S.feedbackNotes.map(note => h('div', { class: 'note' }, h('span', {}, note.text), h('button', { class: 'link', onclick: () => act({ type: 'feedback-reset', bundle: note.bundle, opportunityType: note.type }) }, '恢复'))),
       S.feedbackNotes.length > 1 ? h('button', { class: 'link', onclick: () => act({ type: 'feedback-reset', all: true }) }, '全部恢复') : null) : null,
     h('label', { class: 'tech' }, h('input', { type: 'checkbox', checked: showTech || null, onchange: e => { showTech = e.target.checked; localStorage.setItem('shiyi.tech', showTech ? '1' : '0'); render() } }), '显示技术细节（哪一层判断、用了哪个模型、花了多久）'),
-    h('ol', { class: 'ins' }, [...S.insight].reverse().map(e => {
-      const [label, cls] = VERDICT[e.verdict] ?? [e.verdict, '']
-      const detail = [e.layer, e.signals ? `信号：${e.signals}` : '', e.cost].filter(Boolean).join(' · ')
-      return h('li', {}, h('div', { class: 'ins-top' }, h('span', { class: `verdict ${cls}` }, label), h('span', { class: 'src' }, e.src), h('span', { class: 'at' }, e.at)),
-        h('div', {}, e.text), showTech && detail ? h('div', { class: 'cost' }, detail) : null)
-    })))
+    h('ol', { class: 'ins' },
+      summary?.text ? h('li', { class: 'ins-quiet' },
+        h('div', { class: 'ins-top' }, h('span', { class: 'verdict v-filter' }, '汇总'), h('span', { class: 'src' }, '这一小时')),
+        h('details', { open: quietOpen || null, ontoggle: e => { quietOpen = e.target.open } },
+          h('summary', {}, summary.text),
+          h('ul', { class: 'quiet-apps' }, (summary.byApp || []).map(row => h('li', {}, row.line))))) : null,
+      [...actionable].reverse().map(insightEntry),
+      ...(showTech ? [...(S.quietLog || [])].reverse().map(quietEntry) : []),
+      ...(showTech ? [...folded].reverse().map(insightEntry) : [])))
 }
 /* 我的工作方式：规则可以改、可以加、停用后可以重新启用 */
 function bookView() {
