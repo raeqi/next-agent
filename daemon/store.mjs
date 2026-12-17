@@ -2,6 +2,7 @@
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync } from 'node:fs'
 import { join } from 'node:path'
 import { isDemoMode, modelConfig } from '../bridge/model-config.mjs'
+import { QUIET_LOG_CAP } from './insight-quiet.mjs'
 import { homedir } from 'node:os'
 
 export const HOME = process.env.SHIYI_HOME ?? join(homedir(), '.shiyi')
@@ -34,6 +35,8 @@ const DEFAULT_CONFIG = {
   judgeStableSec: 4,
   // 每小时最多自动调用判断模型的次数（不含你手动重新检查，也不含开口预算）
   judgeBudgetPerHour: 20,
+  // 别人这样叫你时，当成在找你。空着也能认 @我 / @me，以及聊天里问「你」的句子
+  userAliases: [],
 }
 
 const CONFIG_PATH = join(HOME, 'config.json')
@@ -89,8 +92,12 @@ const EMPTY = {
   seenCount: 0,
   observedChanges: 0,
   filteredChanges: 0, // 本地滤掉、没有调用模型的页面变化
+  unsignaledChanges: 0, // 有新内容，但没有明确信号（或信号不够、类型已暂停）
   judgeCalls: 0,      // 自动判断实际调用模型的次数
   judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
+  feedback: {},       // bundle → 建议类型 → {shown, accepted, dismissed, ignored, app}
+  fallbackAt: {},     // bundle → 上次长文回看的时间戳
+  quiet: { buckets: {}, log: [] }, // 过去一小时没开口的观察；log 有上限
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
 }
@@ -102,7 +109,10 @@ function loadState() {
   const cards = (Array.isArray(raw.cards) ? raw.cards : [])
     .filter(c => c.kind !== 'commitment')
     .map(c => c.commitmentId && !c.taskId ? { ...c, taskId: c.commitmentId } : c)
-  const next = { ...EMPTY, ...raw, tasks, cards }
+  const quiet = raw.quiet?.buckets
+    ? { buckets: raw.quiet.buckets, log: Array.isArray(raw.quiet.log) ? raw.quiet.log.slice(-QUIET_LOG_CAP) : [] }
+    : { buckets: {}, log: [] }
+  const next = { ...EMPTY, ...raw, tasks, cards, quiet }
   delete next.commitments
   return next
 }
@@ -116,6 +126,7 @@ export function save() {
   clearTimeout(saveTimer)
   saveTimer = setTimeout(() => {
     state.insight = state.insight.slice(-400)
+    if (state.quiet?.log?.length > QUIET_LOG_CAP) state.quiet.log = state.quiet.log.slice(-QUIET_LOG_CAP)
     writeFileSync(STATE_PATH + '.tmp', JSON.stringify(state, null, 1))
     renameSync(STATE_PATH + '.tmp', STATE_PATH)
   }, 200)

@@ -38,7 +38,7 @@ async function until(pred, label, tries = 40) {
     if (pred(last)) return last
     await new Promise(r => setTimeout(r, 100))
   }
-  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), judgeCalls: last?.judgeCalls, filteredChanges: last?.filteredChanges, tasks: last?.tasks }, null, 1)}\n${log.slice(-800)}`)
+  throw new Error(`${label}\n${JSON.stringify({ cards: last?.cards, insight: last?.insight?.slice(-4), quietSummary: last?.quietSummary, judgeCalls: last?.judgeCalls, filteredChanges: last?.filteredChanges, tasks: last?.tasks }, null, 1)}\n${log.slice(-800)}`)
 }
 function obs(lines) {
   return {
@@ -79,8 +79,10 @@ try {
   for (const extra of ['14:32', '99+', '3分钟前']) await post('/observe', obs([...page, extra]))
   const filtered = await until(s => s.filteredChanges >= 3, '纯噪声没有记成本地过滤')
   assert.equal(filtered.judgeCalls, 0)
-  assert.equal(filtered.insight.filter(e => e.id === 'local-filter').length, 1)
-  assert.ok(filtered.insight.some(e => e.layer === '本地过滤' && /没有调用模型/.test(e.text)))
+  assert.match(filtered.quietSummary.text, /本地过滤 3 次/)
+  assert.match(filtered.quietSummary.text, /没有调用模型/)
+  assert.equal(filtered.insight.filter(e => e.verdict === 'filter' || e.verdict === 'ignore').length, 0)
+  assert.ok(filtered.quietLog.length <= 40)
   assert.equal((await post('/action', { type: 'settings', patch: { judgeBudgetPerHour: 1 } })).status, 200)
   const tuned = await until(s => s.settings.judgeBudgetPerHour === 1, '判断上限没有写进设置')
   assert.equal(tuned.settings.speakBudgetPerHour, 6)
@@ -89,7 +91,7 @@ try {
   assert.equal(seen.judgeCalls, 1)
   assert.ok(seen.insight.some(e => e.layer === '模型判断'))
   await post('/observe', obs([...page, fresh, later]))
-  const capped = await until(s => s.insight.some(e => /已达上限/.test(e.text)), '到上限后没有记下', 120)
+  const capped = await until(s => /已达上限/.test(s.quietSummary?.text || ''), '到上限后没有记下', 120)
   assert.equal(capped.judgeCalls, 1)
   const card = seen.cards.find(c => c.kind === 'opportunity')
   assert.match(card.why, /你/)

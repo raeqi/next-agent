@@ -1,5 +1,6 @@
 // 页面变化的本地门闩：先去掉噪声、算出真正的新文字，再决定要不要叫模型。
 // 滚动带回的旧行、时间、未读角标和过短碎片不叫模型。够长的新内容要等页面稳定。
+// urgent 让明确信号不必凑满字数。admit 可以在调用前否决（没有信号就不叫模型）。
 
 const NOISE_LINE = /^(未读|已读|新消息|条新消息|回复|转发|置顶)$/
 
@@ -146,6 +147,8 @@ function blankSlot() {
 /**
  * 每个应用一份记忆。ingest 立刻返回；真正调用在页面稳定之后。
  * onCall 收到的 focus 是新文字，text 是整页，recent 是先前几行。
+ * urgent(text, slot) 为真时，不够最小字数也会等稳定后交给 admit。
+ * admit(payload) 返回 {call:false} 时记一次跳过，不占判断次数。
  */
 export function createChangeGate(opts = {}) {
   const slots = new Map()
@@ -178,24 +181,27 @@ export function createChangeGate(opts = {}) {
 
   async function fire(slot) {
     const batch = slot.pending.slice()
-    if (charCount(batch.map(p => p.piece).join('')) < minNewChars()) return
+    const body = batch.map(p => p.text).join('\n')
+    if (charCount(batch.map(p => p.piece).join('')) < minNewChars() && !opts.urgent?.(body, slot)) return
     if (!canObserve(slot)) return
+    const payload = {
+      bundle: slot.bundle, app: slot.app, kind: slot.kind, title: slot.title,
+      text: slot.text, focus: body, fields: slot.fields || [],
+      recent: slot.recent.slice(-8).join('\n').slice(-2000),
+    }
+    const decision = opts.admit?.(payload) ?? { call: true }
+    if (!decision.call) { absorb(slot, batch); opts.onSkip?.(decision, slot); return }
     if (!mayCall()) { opts.onCap?.(slot); absorb(slot, batch); return }
-    const recent = slot.recent.slice(-8).join('\n').slice(-2000)
     absorb(slot, batch)
     markCalled()
-    try {
-      await opts.onCall?.({
-        bundle: slot.bundle, app: slot.app, kind: slot.kind, title: slot.title,
-        text: slot.text, focus: batch.map(p => p.text).join('\n'), recent,
-      })
-    } catch (err) { opts.onError?.(err) }
+    try { await opts.onCall?.({ ...payload, ...decision }) }
+    catch (err) { opts.onError?.(err) }
   }
 
   function ingest(frame) {
     const slot = slots.get(frame.bundle) ?? blankSlot()
     slots.set(frame.bundle, slot)
-    Object.assign(slot, { bundle: frame.bundle, app: frame.app, kind: frame.kind, title: frame.title, text: frame.text })
+    Object.assign(slot, { bundle: frame.bundle, app: frame.app, kind: frame.kind, title: frame.title, text: frame.text, fields: frame.fields || [] })
     const current = candidates(frame)
     const key = current.map(l => l.norm).join('\n')
     if (!slot.ready) {
@@ -217,7 +223,8 @@ export function createChangeGate(opts = {}) {
     slot.viewportKey = key
     if (!fresh.length) return { action: 'filter', reason: scrolled ? 'scroll' : 'noise' }
     slot.pending.push(...fresh)
-    if (charCount(slot.pending.map(p => p.piece).join('')) < minNewChars()) return { action: 'filter', reason: 'short' }
+    const body = slot.pending.map(p => p.text).join('\n')
+    if (charCount(slot.pending.map(p => p.piece).join('')) < minNewChars() && !opts.urgent?.(body, slot)) return { action: 'filter', reason: 'short' }
     arm(slot)
     return { action: 'wait' }
   }

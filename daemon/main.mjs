@@ -7,6 +7,9 @@ import { join, dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
 import { state, live, config, saveConfig, APPS, findApp, appName, watching, paused, rawMaterials, WS, HOME, subscribe, changed, save, insight, card, dropCard, maySpeak, spoke, mayJudge, judged, hm, ymd, uid } from './store.mjs'
+import { signalHooks, SIGNAL_LABEL } from './signals.mjs'
+import { noteQuiet, summarizeQuiet } from './insight-quiet.mjs'
+import { effect, rowOf, addCount, resetFeedback, feedbackNotes, OPPORTUNITY_LABEL } from './feedback.mjs'
 import { DEMO_NOTICE, isDemoMode } from '../bridge/model-config.mjs'
 import { opportunityMode } from '../pet/action-policy.mjs'
 import { inspect, digest, executePlan } from './actions.mjs'
@@ -49,48 +52,92 @@ setInterval(() => {
   card({ id: uid('dwell'), kind: 'opportunity', bundle, app: page.app, title: `要我帮你看看「${page.app}」当前页面吗？`, why: '你已在这个应用停留超过两分钟。这不代表遇到困难，如果需要，我可以整理要点、解释内容或看看下一步怎么做。', context: page.text.slice(0, 6000), status: 'suggested', dwell: true })
 }, 20000)
 
-function upsertInsight(entry) {
-  state.insight = state.insight.filter(e => e.id !== entry.id)
-  insight(entry)
+function rememberQuiet(event) {
+  state.quiet ??= { buckets: {}, log: [] }
+  noteQuiet(state.quiet, { ...event, now: Date.now(), at: hm() })
+  changed()
 }
-function noteFiltered(appName) {
+function noteFiltered(app) {
   state.filteredChanges = (state.filteredChanges ?? 0) + 1
-  upsertInsight({
-    id: 'local-filter', src: appName, verdict: 'filter', layer: '本地过滤',
-    text: `已在本地过滤 ${state.filteredChanges} 次无实质变化（时间、未读、滚动或过短文字），没有调用模型`,
-  })
+  rememberQuiet({ app, kind: 'filtered', layer: '本地过滤', text: '时间、未读、滚动或过短文字，没有调用模型' })
 }
-function noteCapped(appName) {
-  upsertInsight({
-    id: 'judge-cap', src: appName, verdict: 'filter', layer: '本地过滤',
+function noteCapped(app) {
+  rememberQuiet({
+    app, kind: 'capped', layer: '本地过滤',
     text: `这一小时的页面判断已达上限（${config.judgeBudgetPerHour} 次），后来的变化先记在本地，不再调用模型`,
   })
 }
+function noteUnsignaled(app, via) {
+  state.unsignaledChanges = (state.unsignaledChanges ?? 0) + 1
+  const reason = via === 'suppressed' ? '这类建议已暂停' : via === 'weak' ? '信号还不够强' : '没有明确信号'
+  rememberQuiet({ app, kind: 'unsignaled', layer: '本地无信号', text: reason })
+}
 
+function settle(cd, event) {
+  if (!cd || cd.kind !== 'opportunity' || cd.dwell || !cd.bundle || !cd.opportunityType) return
+  if (event === 'shown' ? cd.feedbackShown : cd.feedbackSettled) return
+  state.feedback ??= {}
+  const before = effect(rowOf(state.feedback, cd.bundle, cd.opportunityType))
+  addCount(state.feedback, cd.bundle, cd.opportunityType, event, cd.app)
+  if (event === 'shown') { cd.feedbackShown = true; return }
+  cd.feedbackSettled = event
+  const after = effect(rowOf(state.feedback, cd.bundle, cd.opportunityType))
+  if (!before.suppressed && after.suppressed) {
+    const label = OPPORTUNITY_LABEL[cd.opportunityType] || cd.opportunityType
+    insight({ src: cd.app || '反馈', text: `${cd.app}里的「${label}」建议你常忽略，已暂停`, verdict: 'learn', layer: '反馈' })
+  }
+}
+function expireCard(cd) {
+  if (!cd.feedbackSettled && cd.status === 'suggested' && !cd.result) settle(cd, 'ignored')
+  cd.stale = true
+  cd.plan = null
+}
+
+const signalGate = signalHooks({
+  names: () => config.userAliases || [],
+  feedback: () => state.feedback || {},
+  now: () => Date.now(),
+  lastFallback: bundle => state.fallbackAt?.[bundle] || 0,
+})
 const gate = createChangeGate({
   minNewChars: () => config.minNewChars || 40,
   stableMs: () => (Number(config.judgeStableSec) || 4) * 1000,
   canObserve: slot => live.eyes && !paused() && config.apps[slot.bundle] === 'on',
   mayCall: () => mayJudge(),
   markCalled: () => judged(),
+  urgent: signalGate.urgent,
+  admit: signalGate.admit,
   onCap: slot => noteCapped(slot.app),
+  onSkip: (decision, slot) => noteUnsignaled(slot.app, decision.via),
   onError: err => insight({ src: '感知', text: String(err?.message || err), verdict: 'error', layer: '模型判断' }),
-  onCall: payload => judgeObserved(payload),
+  onCall: payload => {
+    if (payload.via === 'fallback') (state.fallbackAt ??= {})[payload.bundle] = Date.now()
+    return judgeObserved(payload)
+  },
 })
 
 async function judgeObserved(payload) {
   if (config.apps[payload.bundle] !== 'on' || !live.eyes || paused()) return
   const page = pages.get(payload.bundle)
+  const signals = payload.signals || []
   const opportunities = await judgeOpportunity({
     app: payload.app, kind: payload.kind, title: payload.title,
-    text: payload.text, focus: payload.focus, recent: payload.recent,
+    text: payload.text, focus: payload.focus, recent: payload.recent, signals, via: payload.via,
   })
   if (config.apps[payload.bundle] !== 'on' || !live.eyes || paused()) return
-  insight({ src: payload.app, text: opportunities.length ? '页面变化已分析，正在筛选建议' : '已分析页面变化，暂未发现明确的帮助机会', verdict: opportunities.length ? 'remember' : 'ignore', layer: '模型判断' })
+  const signalText = signals.map(s => SIGNAL_LABEL[s.type] || s.type).join('、')
+  const layer = payload.via === 'fallback' ? '模型判断 · 长文回看' : '模型判断'
+  if (!opportunities.length) {
+    rememberQuiet({ app: payload.app, kind: 'judged', layer, signals: signalText, text: '已分析页面变化，暂未发现明确的帮助机会' })
+    return
+  }
+  insight({ src: payload.app, text: '页面变化已分析，正在筛选建议', verdict: 'remember', layer, signals: signalText })
   for (const o of opportunities.slice(0, 2)) {
-    if (o.confidence < 0.8 || !maySpeak()) continue
+    const fx = effect(rowOf(state.feedback, payload.bundle, o.type))
+    if (fx.suppressed || !(o.confidence >= fx.confidence) || !maySpeak()) continue
     spoke()
-    const suggestion = { id: uid('op'), kind: 'opportunity', bundle: payload.bundle, app: payload.app, title: o.todo || o.what, why: o.why, quote: o.quote, context: (payload.text || '').slice(0, 6000), hash: page?.hash, actionMode: o.actionMode, opportunityType: o.type, status: 'suggested' }
+    const suggestion = { id: uid('op'), kind: 'opportunity', bundle: payload.bundle, app: payload.app, title: o.todo || o.what, why: o.why, quote: o.quote, context: (payload.text || '').slice(0, 6000), hash: page?.hash, actionMode: o.actionMode, opportunityType: o.type, signals: signalText, status: 'suggested' }
+    settle(suggestion, 'shown')
     card(suggestion)
     if (opportunityMode(suggestion) === 'ui' && config.operations?.[payload.bundle] === 'auto' && config.autoTargets?.[payload.bundle]?.length) {
       try {
@@ -112,10 +159,10 @@ async function observePage(obs) {
   if (pages.get(obs.bundle)?.hash === hash) return
   state.observedChanges = (state.observedChanges ?? 0) + 1
   pages.set(obs.bundle, { hash, text, at: Date.now(), app: app.name, contextFile })
-  const decision = gate.ingest({ bundle: obs.bundle, app: app.name, kind: app.kind, title: obs.title || app.name, text, lines: obs.lines ?? [] })
+  const decision = gate.ingest({ bundle: obs.bundle, app: app.name, kind: app.kind, title: obs.title || app.name, text, lines: obs.lines ?? [], fields: Array.isArray(obs.fields) ? obs.fields.slice(0, 40) : [] })
   if (decision.action === 'filter') noteFiltered(app.name)
   if (decision.action === 'wait') {
-    for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.bundle === obs.bundle && c.hash && c.hash !== hash)) { cd.stale = true; cd.plan = null }
+    for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.bundle === obs.bundle && c.hash && c.hash !== hash)) expireCard(cd)
   }
   changed()
 }
@@ -213,14 +260,22 @@ async function onAction(a) {
       const page = cd && pages.get(cd.bundle)
       if (!page || config.apps[cd.bundle] !== 'on' || !live.eyes || paused()) throw new Error('请先打开并允许观察来源应用')
       const found = await judgeOpportunity({ app: cd.app, kind: appInfo(cd.bundle).kind, title: cd.app, text: page.text })
+      settle(cd, 'accepted')
       dropCard(cd.id)
-      for (const o of found.filter(o => o.confidence >= 0.8).slice(0, 2)) card({ id: uid('op'), kind: 'opportunity', bundle: cd.bundle, app: cd.app, title: o.todo || o.what, why: o.why, quote: o.quote, context: page.text, hash: page.hash, actionMode: o.actionMode, opportunityType: o.type, status: 'suggested' })
+      for (const o of found.slice(0, 2)) {
+        const fx = effect(rowOf(state.feedback, cd.bundle, o.type))
+        if (fx.suppressed || !(o.confidence >= fx.confidence)) continue
+        const suggestion = { id: uid('op'), kind: 'opportunity', bundle: cd.bundle, app: cd.app, title: o.todo || o.what, why: o.why, quote: o.quote, context: page.text, hash: page.hash, actionMode: o.actionMode, opportunityType: o.type, status: 'suggested' }
+        settle(suggestion, 'shown')
+        card(suggestion)
+      }
       break
     }
     case 'delegate-opportunity': {
       const cd = state.cards.find(x => x.id === a.cardId && x.kind === 'opportunity')
       if (!cd || cd.stale || cd.status === 'delegated' || opportunityMode(cd) !== 'task') throw new Error('建议已变化或不适合后台执行，请重新检查')
       if (config.apps[cd.bundle] !== 'on' || !live.eyes || paused()) throw new Error('观察权限已撤销或暂停')
+      settle(cd, 'accepted')
       const path = join(WS, 'context', cd.id + '.txt'); writeFileSync(path, cd.context)
       const t = { id: uid('t'), source: 'suggestion', app: cd.app, what: cd.title, todo: cd.title, quote: cd.quote || cd.title, contextFiles: [path], at: new Date().toISOString(), status: 'queued' }
       state.tasks.push(t); cd.status = 'delegated'; cd.taskId = t.id; changed(); startTask(t); break
@@ -228,6 +283,7 @@ async function onAction(a) {
     case 'plan-page': {
       const cd = state.cards.find(x => x.id === a.cardId && x.kind === 'opportunity')
       if (!cd || cd.stale || opportunityMode(cd) !== 'ui' || config.apps[cd.bundle] !== 'on') throw new Error('请先重新检查建议或确认操作类型')
+      settle(cd, 'accepted')
       const page = await inspect(cd.bundle)
       const plan = await planAction({ goal: cd.title, page })
       if (!plan.step) { cd.executionMessage = plan.why; break }
@@ -237,12 +293,13 @@ async function onAction(a) {
     }
     case 'execute-page': {
       const cd = state.cards.find(x => x.id === a.cardId && x.kind === 'opportunity')
-      if (cd && !cd.stale) await executePlan(cd)
+      if (cd && !cd.stale) { settle(cd, 'accepted'); await executePlan(cd) }
       break
     }
     case 'review-page': {
       const cd = state.cards.find(x => x.id === a.cardId && x.kind === 'opportunity')
       if (!cd || cd.stale || opportunityMode(cd) !== 'analysis' || cd.status === 'working' || config.apps[cd.bundle] !== 'on' || !live.eyes || paused()) break
+      settle(cd, 'accepted')
       cd.status = 'working'; cd.startedAt = Date.now(); cd.error = ''; cd.progress = '等待模型执行，最长三分钟'; changed()
       const dir = join(WS, 'context'); mkdirSync(dir, { recursive: true })
       const path = join(dir, cd.id + '.txt'); writeFileSync(path, cd.context)
@@ -256,7 +313,24 @@ async function onAction(a) {
       live.eyes = !!a.on
       insight({ src: '你', text: a.on ? '睁眼' : '闭眼：什么都不看', verdict: a.on ? 'remember' : 'private' })
       break
-    case 'dismiss': dropCard(a.cardId); break
+    case 'dismiss': {
+      const cd = state.cards.find(x => x.id === a.cardId)
+      if (cd?.status === 'suggested' && !cd.result && !cd.feedbackSettled) settle(cd, 'dismissed')
+      dropCard(a.cardId); break
+    }
+    case 'feedback-reset': {
+      state.feedback ??= {}
+      if (a.all) {
+        resetFeedback(state.feedback)
+        insight({ src: '你', text: '已清空建议反馈，暂停的类型会重新出现', verdict: 'learn' })
+      } else if (a.bundle && a.opportunityType) {
+        const app = state.feedback[a.bundle]?.[a.opportunityType]?.app || appName(a.bundle)
+        const label = OPPORTUNITY_LABEL[a.opportunityType] || a.opportunityType
+        resetFeedback(state.feedback, a.bundle, a.opportunityType)
+        insight({ src: '你', text: `已恢复${app}里的「${label}」建议`, verdict: 'learn' })
+      }
+      break
+    }
     case 'learn': {
       const cd = state.cards.find(x => x.id === a.cardId)
       if (cd && a.accept) {
@@ -323,8 +397,9 @@ async function onAction(a) {
       if (p.judgeStableSec != null) patch.judgeStableSec = Math.min(30, Math.max(1, Number(p.judgeStableSec) || 4))
       if (p.minNewChars != null) patch.minNewChars = Math.min(400, Math.max(8, Math.round(Number(p.minNewChars) || 40)))
       if (Array.isArray(p.materials)) patch.materials = p.materials.map(x => String(x).trim()).filter(Boolean)
+      if (Array.isArray(p.userAliases)) patch.userAliases = [...new Set(p.userAliases.map(x => String(x).trim()).filter(x => x.length >= 1 && x.length <= 32))].slice(0, 8)
       saveConfig(patch)
-      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹' })[k]).join('、')}`, verdict: 'remember' })
+      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹', userAliases: '你的称呼' })[k]).join('、')}`, verdict: 'remember' })
       break
     }
     case 'pause': {
@@ -357,10 +432,12 @@ function snapshot() {
     focus: live.focus, screenAccess: live.screenAccess,
     watch: { bundles: on, interval: config.captureIntervalSec, paused: isPaused || !live.eyes },
     apps: [...new Set([...Object.values(config.discoveredApps ?? {}), ...Object.keys(seenBundles)])].map(name => ({ name })).map(a => { const v = bundlesOf(a.name).map(b => config.apps[b]); return { name: a.name, operation: config.operations?.[bundlesOf(a.name)[0]] ?? 'off', autoTargets: config.autoTargets?.[bundlesOf(a.name)[0]] ?? [], state: v.includes('on') ? 'on' : v.includes('off') ? 'off' : 'unasked' } }),
-    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, judgeBudgetPerHour: config.judgeBudgetPerHour, judgeStableSec: config.judgeStableSec, minNewChars: config.minNewChars, materials: rawMaterials() },
+    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, judgeBudgetPerHour: config.judgeBudgetPerHour, judgeStableSec: config.judgeStableSec, minNewChars: config.minNewChars, materials: rawMaterials(), userAliases: config.userAliases || [] },
     seeing: Date.now() - live.lastObserveAt < 10_000,
     working: live.working, thinking: live.thinking, lastTool: live.lastTool ?? '', nod: live.nod, nodText: live.nodText,
-    observedChanges: state.observedChanges ?? 0, filteredChanges: state.filteredChanges ?? 0, judgeCalls: state.judgeCalls ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
+    observedChanges: state.observedChanges ?? 0, filteredChanges: state.filteredChanges ?? 0, unsignaledChanges: state.unsignaledChanges ?? 0, judgeCalls: state.judgeCalls ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
+    quietSummary: summarizeQuiet(state.quiet, Date.now()), quietLog: state.quiet?.log ?? [],
+    feedbackNotes: feedbackNotes(state.feedback),
     tasks: state.tasks.slice(-40), wrapUpAt: config.wrapUpAt, home: HOME,
   }
 }
@@ -443,7 +520,7 @@ server.listen(PORT, '127.0.0.1', () => {
     } else console.log('（还没构建桌宠：sh scripts/build-native.sh）')
   }
   for (const c of state.cards.filter(c => c.kind === 'opportunity' && c.status === 'working')) { c.status = 'failed'; c.error = '上次处理被后台重启中断，请重试'; changed() }
-  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.status !== 'delegated' && !c.result)) cd.stale = true
+  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.status !== 'delegated' && !c.result)) expireCard(cd)
   for (const t of state.tasks.filter(t => t.status === 'running')) { t.status = 'blocked'; t.progress = '后台曾中断，请重试任务'; changed() }
   tick()
 })
