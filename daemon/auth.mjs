@@ -21,6 +21,17 @@ export function loadToken(home) {
   return token
 }
 
+/** 原生端被系统重新拉起时没有启动参数，靠这份文件找到正在听的后台。 */
+export function daemonInfoPath(home) {
+  return join(home, 'daemon.json')
+}
+
+export function writeDaemonInfo(home, { port, token }) {
+  const path = daemonInfoPath(home)
+  writeFileSync(path, JSON.stringify({ port, token }) + '\n', { mode: 0o600 })
+  chmodSync(path, 0o600)
+}
+
 /** 没有 Origin 的请求视为本机 CLI 或原生端。带了 Origin 就必须是本服务自己。 */
 export function originAllowed(origin, port) {
   if (origin == null || origin === '') return true

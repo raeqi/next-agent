@@ -1,6 +1,6 @@
 // 拾遗.app：浮在所有窗口上方的桌宠 + 「眼睛」（白名单应用，本机 OCR）。
 // 业务逻辑全部在本机 daemon（node daemon/main.mjs）里；这里只负责：
-//   1) 透明置顶小窗，加载 http://127.0.0.1:7801/pet/
+//   1) 透明置顶小窗，加载本机 daemon 的 /pet/（默认 http://127.0.0.1:18746）
 //   2) 按设置的间隔：前台应用在白名单里、没暂停 → 截该窗口 → Vision OCR → POST /observe
 //      白名单/间隔/暂停由桌宠页面从 daemon 读来再告诉这里；收到之前什么都不截（默认不看）
 //   3) 前台应用变化 → POST /focus（daemon 判断私密名单、更新桌宠状态）
@@ -12,13 +12,55 @@ import Vision
 import ApplicationServices
 import ScreenCaptureKit
 
-let DAEMON = URL(string: ProcessInfo.processInfo.environment["SHIYI_URL"] ?? "http://127.0.0.1:7801")!
-let TOKEN: String = {
-    if let env = ProcessInfo.processInfo.environment["SHIYI_TOKEN"], !env.isEmpty { return env }
-    let home = ProcessInfo.processInfo.environment["SHIYI_HOME"] ?? (NSHomeDirectory() as NSString).appendingPathComponent(".shiyi")
-    let path = (home as NSString).appendingPathComponent("token")
-    return (try? String(contentsOfFile: path, encoding: .utf8))?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-}()
+struct DaemonLink {
+    var base: URL
+    var token: String
+}
+
+func shiyiHome() -> String {
+    let env = ProcessInfo.processInfo.environment["SHIYI_HOME"] ?? ""
+    if !env.isEmpty { return env }
+    return (NSHomeDirectory() as NSString).appendingPathComponent(".shiyi")
+}
+
+func jsonInt(_ value: Any?) -> Int? {
+    if let n = value as? Int { return n }
+    if let n = value as? NSNumber { return n.intValue }
+    return nil
+}
+
+/// 系统授予屏幕录制后会自己重启应用，启动参数会丢。端口和令牌从数据目录读。
+func readDaemonLink() -> DaemonLink {
+    var port = 18746
+    var token = ""
+    var haveFile = false
+    let home = shiyiHome() as NSString
+    let infoURL = URL(fileURLWithPath: home.appendingPathComponent("daemon.json"))
+    if let data = try? Data(contentsOf: infoURL),
+       let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+        haveFile = true
+        if let p = jsonInt(obj["port"]), (1...65535).contains(p) { port = p }
+        token = (obj["token"] as? String ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if !haveFile, let raw = ProcessInfo.processInfo.environment["SHIYI_URL"], !raw.isEmpty, let url = URL(string: raw), url.host != nil {
+        if token.isEmpty {
+            token = (ProcessInfo.processInfo.environment["SHIYI_TOKEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if token.isEmpty {
+            token = (try? String(contentsOfFile: home.appendingPathComponent("token"), encoding: .utf8))?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        }
+        return DaemonLink(base: url, token: token)
+    }
+    if token.isEmpty {
+        token = (ProcessInfo.processInfo.environment["SHIYI_TOKEN"] ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+    if token.isEmpty {
+        token = (try? String(contentsOfFile: home.appendingPathComponent("token"), encoding: .utf8))?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    }
+    return DaemonLink(base: URL(string: "http://127.0.0.1:\(port)")!, token: token)
+}
 
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -38,6 +80,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     var dragging = false
     var hover: Timer?
     var outsideMonitor: Any?
+    var daemon = readDaemonLink()
 
     func applicationDidFinishLaunching(_ n: Notification) {
         let cfg = WKWebViewConfiguration()
@@ -76,9 +119,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
         timer = Timer.scheduledTimer(withTimeInterval: interval, repeats: true) { [weak self] _ in self?.tick() }
     }
 
-    func loadPet() { web.load(URLRequest(url: DAEMON.appendingPathComponent("pet/"))) }
+    func loadPet() {
+        daemon = readDaemonLink()
+        web.load(URLRequest(url: daemon.base.appendingPathComponent("pet/")))
+    }
 
-    // daemon 还没起来时，过 3 秒重试
+    // daemon 还没起来、或系统重启应用后连接文件刚写好：过 3 秒再读一次再连。
     func webView(_ w: WKWebView, didFail n: WKNavigation!, withError e: Error) { retry() }
     func webView(_ w: WKWebView, didFailProvisionalNavigation n: WKNavigation!, withError e: Error) { retry() }
     func retry() { DispatchQueue.main.asyncAfter(deadline: .now() + 3) { self.loadPet() } }
@@ -233,10 +279,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, WKScriptMessageHandler
     }
 
     func post(_ path: String, _ body: [String: Any]) {
-        var req = URLRequest(url: DAEMON.appendingPathComponent(path))
+        daemon = readDaemonLink()
+        var req = URLRequest(url: daemon.base.appendingPathComponent(path))
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "content-type")
-        if !TOKEN.isEmpty { req.setValue(TOKEN, forHTTPHeaderField: "X-Shiyi-Token") }
+        if !daemon.token.isEmpty { req.setValue(daemon.token, forHTTPHeaderField: "X-Shiyi-Token") }
         req.httpBody = try? JSONSerialization.data(withJSONObject: body)
         URLSession.shared.dataTask(with: req).resume()
     }

@@ -10,7 +10,7 @@
 
 native/Shiyi.swift 的 NSPanel + WKWebView 承载 pet/ 界面。原生端报告前台应用，用 ScreenCaptureKit 截取白名单里的前台窗口（macOS 14+；没有屏幕录制权限就跳过），再做本机 Vision OCR，带本机令牌 POST /focus、/observe 给 daemon/main.mjs。界面用同一令牌订阅 /events，向 /action 提交用户操作。
 
-后台默认开发端口18746。scripts/start-desktop.sh 编译后把运行副本放到固定 ~/Applications/Shiyi.app，仅源码变化时重建，避免同步文件夹的扩展属性破坏签名；SHIYI_NATIVE_APP、SHIYI_NATIVE_BINARY、SHIYI_URL 指定运行副本与连接。数据默认 ~/.shiyi，SHIYI_HOME 可隔离。当前会话运行目录 /tmp/shiyi-desktop-live 为测试环境，不是正式安装方案。
+后台默认开发端口18746。scripts/start-desktop.sh 编译后把运行副本放到固定 ~/Applications/Shiyi.app，仅源码变化时重建。源码哈希写在数据目录的 source.sha256，不放进已签名的 bundle。数据默认 ~/.shiyi，SHIYI_HOME 可隔离。当前会话运行目录 /tmp/shiyi-desktop-live 为测试环境，不是正式安装方案。
 
 ## 感知与建议
 
@@ -44,13 +44,13 @@ SSE重连成功清除过期断线气泡；前端静态资源需要重新加载�
 
 ## 本机接口
 
-daemon 只听 127.0.0.1。首次启动在数据目录（默认 ~/.shiyi，或 SHIYI_HOME）写入 token，权限 0600，之后沿用。会改状态或返回私有内容的接口必须带请求头 `X-Shiyi-Token`：POST /observe、/focus、/action，以及 GET /events、/file。请求如果带了 Origin，必须是 `http://127.0.0.1:<端口>` 或 `http://localhost:<端口>`；没有 Origin 的本机 CLI 和原生端，只要令牌对就放行。桌宠页面由 daemon 注入这份令牌，再用同一个请求头订阅事件和提交操作。原生端从环境变量 SHIYI_TOKEN 或同一份 token 文件读取。响应不设置跨源放行头。
+daemon 只听 127.0.0.1。首次启动在数据目录（默认 ~/.shiyi，或 SHIYI_HOME）写入 token，权限 0600，之后沿用。会改状态或返回私有内容的接口必须带请求头 `X-Shiyi-Token`：POST /observe、/focus、/action，以及 GET /events、/file。请求如果带了 Origin，必须是 `http://127.0.0.1:<端口>` 或 `http://localhost:<端口>`；没有 Origin 的本机 CLI 和原生端，只要令牌对就放行。桌宠页面由 daemon 注入这份令牌，再用同一个请求头订阅事件和提交操作。daemon 把当前端口和令牌写进数据目录的 daemon.json（0600）。原生端每次连接都读这份文件，所以系统在授予屏幕录制后自行重启应用时，仍然能找到后台；没有这份文件时端口用 18746。环境变量 SHIYI_URL、SHIYI_TOKEN 只在文件还不存在时使用。响应不设置跨源放行头。
 
 GET /debug/last 会返回原始 OCR。它默认不存在；只有 SHIYI_DEBUG=1 或 `--debug` 时才打开，并且同样要令牌和来源检查。
 
 ## 验证
 
-`npm test` 覆盖模型配置、无 key 的演示模式、任务执行和本机接口鉴权。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy。
+`npm test` 覆盖模型配置、无 key 的演示模式、任务执行和本机接口鉴权。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy，并在 macOS 上按 `scripts/start-desktop.sh` 签名后执行 `codesign --verify --deep --strict`。
 
 真实模型分别验证机会判断、单步规划、工具计算交叉验证和 reviewContext 文件读取；独立 npm 运行时的模型连接与工具交付已验证。完整原生权限、实际填写、外部点击关闭、定时投递桌宠仍待验证。
 

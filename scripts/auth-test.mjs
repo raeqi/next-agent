@@ -77,6 +77,10 @@ try {
   const token = readFileSync(tokenPath, 'utf8').trim()
   check('沿用已有令牌', token === seeded)
   check('令牌文件是 0600', (statSync(tokenPath).mode & 0o777) === 0o600)
+  const infoPath = join(home, 'daemon.json')
+  const info = JSON.parse(readFileSync(infoPath, 'utf8'))
+  check('连接文件是 0600', (statSync(infoPath).mode & 0o777) === 0o600)
+  check('连接文件写出端口和令牌', info.port === server.port && info.token === token)
 
   const auth = { 'x-shiyi-token': token }
   const json = { ...auth, 'content-type': 'application/json' }

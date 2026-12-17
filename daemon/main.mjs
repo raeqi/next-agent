@@ -12,7 +12,7 @@ import { opportunityMode } from '../pet/action-policy.mjs'
 import { inspect, digest, executePlan } from './actions.mjs'
 import { appInfo, NEVER, ocrText, fingerprint } from './perceive.mjs'
 import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask } from './agent.mjs'
-import { authorize, loadToken, originAllowed } from './auth.mjs'
+import { authorize, loadToken, originAllowed, writeDaemonInfo } from './auth.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
 const args = process.argv.slice(2)
@@ -387,7 +387,10 @@ const server = createServer(async (req, res) => {
   }
 })
 
+writeDaemonInfo(HOME, { port: PORT, token: TOKEN })
+
 server.listen(PORT, '127.0.0.1', () => {
+  writeDaemonInfo(HOME, { port: PORT, token: TOKEN })
   console.log(`拾遗 daemon → http://127.0.0.1:${PORT}/pet/   数据：${HOME}`)
   if (isDemoMode()) console.log(DEMO_NOTICE)
   const app = process.env.SHIYI_NATIVE_APP || join(ROOT, 'native/build/Shiyi.app')

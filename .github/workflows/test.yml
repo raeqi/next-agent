@@ -22,5 +22,16 @@ jobs:
     runs-on: macos-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Compile native pet
-        run: sh scripts/build-native.sh
+      - name: Build, sign, and verify
+        env:
+          SHIYI_NATIVE_APP: ${{ runner.temp }}/Shiyi.app
+          SHIYI_HOME: ${{ runner.temp }}/shiyi-home
+        run: |
+          sh scripts/start-desktop.sh --build-only
+          test ! -e "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          test -f "$SHIYI_HOME/source.sha256"
+          codesign --verify --deep --strict "$SHIYI_NATIVE_APP"
+          printf 'stale\n' > "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          sh scripts/start-desktop.sh --build-only
+          test ! -e "$SHIYI_NATIVE_APP/Contents/source.sha256"
+          codesign --verify --deep --strict "$SHIYI_NATIVE_APP"
