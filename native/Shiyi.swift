@@ -190,12 +190,19 @@ final class InputWatch {
         }
     }
 
-    /// 1 = 撤销，2 = 重做。比较完就丢掉字符。
+    /// 1 = 撤销，2 = 重做。只比较是不是 Z，不保存字符。
     private func chord(_ event: CGEvent) -> Int {
         guard event.flags.contains(.maskCommand) else { return 0 }
-        let z = event.getIntegerValueField(.keyboardEventKeycode) == 6 || event.unicodeString?.lowercased() == "z"
-        if !z { return 0 }
+        if !isZKey(event) { return 0 }
         return event.flags.contains(.maskShift) ? 2 : 1
+    }
+
+    private func isZKey(_ event: CGEvent) -> Bool {
+        if event.getIntegerValueField(.keyboardEventKeycode) == 6 { return true }
+        var length: UniCharCount = 0
+        var buffer = [UniChar](repeating: 0, count: 4)
+        CGEventKeyboardGetUnicodeString(event, 4, &length, &buffer)
+        return length == 1 && (buffer[0] == 122 || buffer[0] == 90)
     }
 
     private func noteNS(_ event: NSEvent) {
@@ -330,7 +337,14 @@ private func axRaw(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
     return value
 }
 private func axString(_ element: AXUIElement, _ key: String) -> String { axRaw(element, key) as? String ?? "" }
-private func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? { axRaw(element, key) as? AXUIElement }
+private func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
+    guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+    return raw as AXUIElement
+}
+private func axCFValue(_ element: AXUIElement, _ key: String) -> AXValue? {
+    guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+    return raw as AXValue
+}
 private func axChildren(_ element: AXUIElement) -> [AXUIElement] { axRaw(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 
 private func undoTitle(pid: pid_t) -> String? {
@@ -354,7 +368,7 @@ private func elementIdentity(_ element: AXUIElement) -> String {
     guard !role.isEmpty else { return "" }
     var point = CGPoint.zero
     var size = CGSize.zero
-    if let pos = axRaw(element, kAXPositionAttribute) as? AXValue, let siz = axRaw(element, kAXSizeAttribute) as? AXValue {
+    if let pos = axCFValue(element, kAXPositionAttribute), let siz = axCFValue(element, kAXSizeAttribute) {
         withUnsafeMutablePointer(to: &point) { _ = AXValueGetValue(pos, .cgPoint, UnsafeMutableRawPointer($0)) }
         withUnsafeMutablePointer(to: &size) { _ = AXValueGetValue(siz, .cgSize, UnsafeMutableRawPointer($0)) }
     }
