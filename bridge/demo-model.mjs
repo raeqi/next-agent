@@ -150,6 +150,10 @@ function reviewFile(cwd, prompt) {
 }
 
 function reply(cwd, prompt) {
+  if (prompt.includes('本地已经推断出的排版规则')) {
+    const line = (prompt.match(/可以沿用这句的意思：([^\n]+)/) || [])[1]
+    return (line || '要我按同样的排版改剩下的页吗？').trim()
+  }
   if (prompt.includes('任务状态.json')) return taskFiles(cwd, prompt)
   if (prompt.includes('看法.md')) return reviewFile(cwd, prompt)
   if (prompt.includes('桌面操作规划器')) return JSON.stringify(plan(prompt))

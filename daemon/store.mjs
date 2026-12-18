@@ -37,6 +37,8 @@ const DEFAULT_CONFIG = {
   judgeBudgetPerHour: 20,
   // 别人这样叫你时，当成在找你。空着也能认 @我 / @me，以及聊天里问「你」的句子
   userAliases: [],
+  // 重复排版：数鼠标和撤销次数。关掉后不申请输入监测，也不读文稿结构
+  behaviorWatch: true,
 }
 
 const CONFIG_PATH = join(HOME, 'config.json')
@@ -97,6 +99,7 @@ const EMPTY = {
   judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
   feedback: {},       // bundle → 建议类型 → {shown, accepted, dismissed, ignored, app}
   fallbackAt: {},     // bundle → 上次长文回看的时间戳
+  formatDismissed: {}, // 文稿键 → 日期。今天忽略过的演示文稿不再提代改
   quiet: { buckets: {}, log: [] }, // 过去一小时没开口的观察；log 有上限
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',
@@ -119,7 +122,7 @@ function loadState() {
 export const state = loadState()
 
 // 运行时（不持久）
-export const live = { eyes: true, focus: { bundle: '', name: '' }, screenAccess: true, working: 0, thinking: 0, lastObserveAt: 0, nod: 0, nodText: '', currentConv: '' }
+export const live = { eyes: true, focus: { bundle: '', name: '' }, screenAccess: true, inputAccess: null, axAccess: null, working: 0, thinking: 0, lastObserveAt: 0, nod: 0, nodText: '', currentConv: '' }
 
 let saveTimer
 export function save() {

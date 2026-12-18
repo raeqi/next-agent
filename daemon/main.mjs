@@ -2,7 +2,7 @@
 // 拾遗 daemon：看允许的应用 → 判断要不要帮忙 → 准备结果或执行交办的任务。
 //   node daemon/main.mjs [--port 7801] [--no-pet] [--debug]
 import { createServer } from 'node:http'
-import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
+import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync, watch } from 'node:fs'
 import { join, dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
@@ -15,7 +15,10 @@ import { opportunityMode } from '../pet/action-policy.mjs'
 import { inspect, digest, executePlan } from './actions.mjs'
 import { appInfo, NEVER, ocrText, fingerprint } from './perceive.mjs'
 import { createChangeGate } from './page-change.mjs'
-import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask } from './agent.mjs'
+import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask, phraseFormat } from './agent.mjs'
+import { createBehavior } from './behavior.mjs'
+import { applyToCopy, commitReplacement, discardCopy, frontDeckPath, readFrontDeck, revertReplacement } from './deck.mjs'
+import { readPptx } from './pptx.mjs'
 import { authorize, loadToken, originAllowed, writeDaemonInfo } from './auth.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -92,6 +95,58 @@ function expireCard(cd) {
   cd.stale = true
   cd.plan = null
 }
+
+const watchedDecks = new Set()
+// macOS 上 fs.watch 走 FSEvents，只订阅已经打开的那一个 pptx，不扫目录。
+function watchDeck(s) {
+  if (!s?.path || !/\.pptx$/i.test(s.path) || watchedDecks.has(s.path)) return
+  watchedDecks.add(s.path)
+  try {
+    const watcher = watch(s.path, { persistent: false }, () => {
+      clearTimeout(watcher._timer)
+      watcher._timer = setTimeout(() => {
+        try { behavior.noteFile(s.bundle, s.path, readPptx(readFileSync(s.path))) }
+        catch { /* 文件可能正在写入 */ }
+      }, 500)
+    })
+    watcher.on('error', () => watchedDecks.delete(s.path))
+  } catch { watchedDecks.delete(s.path) }
+}
+const behavior = createBehavior({
+  now: () => Date.now(),
+  today: () => ymd(),
+  state: () => state,
+  enabled: () => config.behaviorWatch !== false && live.eyes && !paused(),
+  pauseMs: () => (Number(config.behaviorPauseSec) || 3) * 1000,
+  maySpeak,
+  isDemo: () => isDemoMode(),
+  resolvePath: s => frontDeckPath(s.bundle),
+  readDeck: s => readFrontDeck({ bundle: s.bundle, path: s.path }),
+  watchFile: watchDeck,
+  sentence: async rule => {
+    if (!mayJudge()) return rule.sentence
+    judged()
+    return phraseFormat(rule)
+  },
+  onOffer: suggestion => {
+    if (!maySpeak()) return
+    spoke()
+    settle(suggestion, 'shown')
+    card(suggestion)
+    insight({ src: suggestion.app, text: suggestion.title, verdict: 'speak', layer: '重复排版', signals: '排版' })
+  },
+  onQuiet: (s, reason) => {
+    const text = reason === 'suppressed' ? '这类排版建议已暂停' : reason === 'budget' ? '这一小时开口次数用完了' : '先不提'
+    rememberQuiet({ app: s.app || '幻灯片', kind: 'unsignaled', layer: '重复排版', text })
+  },
+  onError: err => insight({ src: '排版', text: String(err?.message || err), verdict: 'error', layer: '重复排版' }),
+  onAccess: event => {
+    if (event.input != null) live.inputAccess = !!event.input
+    if (event.accessibility != null) live.axAccess = !!event.accessibility
+    changed()
+  },
+  uid: () => uid('fmt'),
+})
 
 const signalGate = signalHooks({
   names: () => config.userAliases || [],
@@ -245,6 +300,53 @@ const sh = (cmd, a) => process.env.SHIYI_DRY
 
 function taskById(id) { return id ? state.tasks.find(t => t.id === id) : null }
 
+async function onFormat(a) {
+  const cd = state.cards.find(x => x.id === a.cardId && x.actionMode === 'format')
+  if (!cd) return
+  if (a.type === 'format-cancel') {
+    discardCopy(cd.copyPath)
+    behavior.rememberDismiss(cd)
+    dropCard(cd.id)
+    return
+  }
+  if (a.type === 'format-apply') {
+    if (cd.formatPhase && cd.formatPhase !== 'offer') return
+    settle(cd, 'accepted')
+    cd.status = 'working'
+    cd.error = ''
+    changed()
+    const result = await applyToCopy({ path: cd.docPath, rule: cd.rule })
+    cd.status = 'suggested'
+    if (result.error) { cd.error = result.error; changed(); return }
+    cd.formatPhase = 'preview'
+    cd.copyPath = result.copyPath
+    cd.title = result.summary
+    cd.why = '看过副本之后再决定。确认替换时，原来的文件会留成旁边的备份，可以一步换回去。'
+    changed()
+    return
+  }
+  if (a.type === 'format-confirm') {
+    const result = commitReplacement(cd.docPath, cd.copyPath)
+    if (result.error) { cd.error = result.error; if (result.backupPath) cd.backupPath = result.backupPath; changed(); return }
+    cd.formatPhase = 'done'
+    cd.backupPath = result.backupPath
+    cd.title = result.summary
+    cd.why = '原件已经换成改好的版本。'
+    cd.error = ''
+    changed()
+    return
+  }
+  if (a.type === 'format-undo') {
+    const result = revertReplacement(cd.docPath, cd.backupPath)
+    if (result.error) { cd.error = result.error; changed(); return }
+    cd.formatPhase = 'undone'
+    cd.title = result.summary
+    cd.why = ''
+    cd.error = ''
+    changed()
+  }
+}
+
 async function onAction(a) {
   const task = taskById(a.taskId)
   switch (a.type) {
@@ -313,8 +415,18 @@ async function onAction(a) {
       live.eyes = !!a.on
       insight({ src: '你', text: a.on ? '睁眼' : '闭眼：什么都不看', verdict: a.on ? 'remember' : 'private' })
       break
+    case 'format-apply':
+    case 'format-confirm':
+    case 'format-cancel':
+    case 'format-undo':
+      await onFormat(a)
+      break
     case 'dismiss': {
       const cd = state.cards.find(x => x.id === a.cardId)
+      if (cd?.actionMode === 'format') {
+        if (cd.formatPhase === 'preview') discardCopy(cd.copyPath)
+        behavior.rememberDismiss(cd)
+      }
       if (cd?.status === 'suggested' && !cd.result && !cd.feedbackSettled) settle(cd, 'dismissed')
       dropCard(a.cardId); break
     }
@@ -398,8 +510,9 @@ async function onAction(a) {
       if (p.minNewChars != null) patch.minNewChars = Math.min(400, Math.max(8, Math.round(Number(p.minNewChars) || 40)))
       if (Array.isArray(p.materials)) patch.materials = p.materials.map(x => String(x).trim()).filter(Boolean)
       if (Array.isArray(p.userAliases)) patch.userAliases = [...new Set(p.userAliases.map(x => String(x).trim()).filter(x => x.length >= 1 && x.length <= 32))].slice(0, 8)
+      if (p.behaviorWatch != null) patch.behaviorWatch = !!p.behaviorWatch
       saveConfig(patch)
-      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹', userAliases: '你的称呼' })[k]).join('、')}`, verdict: 'remember' })
+      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹', userAliases: '你的称呼', behaviorWatch: '重复排版' })[k]).join('、')}`, verdict: 'remember' })
       break
     }
     case 'pause': {
@@ -413,6 +526,8 @@ async function onAction(a) {
     case 'open-data': await sh('open', [HOME]); break
     case 'wrapup': wrapCard(); break
     case 'open-privacy': await sh('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ScreenCapture']); break
+    case 'open-input-privacy': await sh('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_ListenEvent']); break
+    case 'open-ax-privacy': await sh('open', ['x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility']); break
     case 'quit': shutdown(); return
   }
   changed()
@@ -429,10 +544,10 @@ function snapshot() {
   return {
     mode, eyes: live.eyes, paused: isPaused, pauseUntil: config.pauseUntil, watching: watchingNow, watchingApp: watchingNow ? appName(live.focus.bundle) : '',
     demo: isDemoMode(), demoNotice: isDemoMode() ? DEMO_NOTICE : '',
-    focus: live.focus, screenAccess: live.screenAccess,
-    watch: { bundles: on, interval: config.captureIntervalSec, paused: isPaused || !live.eyes },
+    focus: live.focus, screenAccess: live.screenAccess, inputAccess: live.inputAccess, axAccess: live.axAccess,
+    watch: { bundles: on, interval: config.captureIntervalSec, paused: isPaused || !live.eyes, behavior: config.behaviorWatch !== false && live.eyes && !isPaused },
     apps: [...new Set([...Object.values(config.discoveredApps ?? {}), ...Object.keys(seenBundles)])].map(name => ({ name })).map(a => { const v = bundlesOf(a.name).map(b => config.apps[b]); return { name: a.name, operation: config.operations?.[bundlesOf(a.name)[0]] ?? 'off', autoTargets: config.autoTargets?.[bundlesOf(a.name)[0]] ?? [], state: v.includes('on') ? 'on' : v.includes('off') ? 'off' : 'unasked' } }),
-    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, judgeBudgetPerHour: config.judgeBudgetPerHour, judgeStableSec: config.judgeStableSec, minNewChars: config.minNewChars, materials: rawMaterials(), userAliases: config.userAliases || [] },
+    settings: { captureIntervalSec: config.captureIntervalSec, morningAt: config.morningAt, wrapUpAt: config.wrapUpAt, speakBudgetPerHour: config.speakBudgetPerHour, judgeBudgetPerHour: config.judgeBudgetPerHour, judgeStableSec: config.judgeStableSec, minNewChars: config.minNewChars, materials: rawMaterials(), userAliases: config.userAliases || [], behaviorWatch: config.behaviorWatch !== false },
     seeing: Date.now() - live.lastObserveAt < 10_000,
     working: live.working, thinking: live.thinking, lastTool: live.lastTool ?? '', nod: live.nod, nodText: live.nodText,
     observedChanges: state.observedChanges ?? 0, filteredChanges: state.filteredChanges ?? 0, unsignaledChanges: state.unsignaledChanges ?? 0, judgeCalls: state.judgeCalls ?? 0, cards: state.cards, rules: state.rules, insight: state.insight.slice(-120), seenCount: state.seenCount,
@@ -445,7 +560,7 @@ function snapshot() {
 /* ═════════════ HTTP ═════════════ */
 
 const TYPES = { '.html': 'text/html; charset=utf-8', '.js': 'text/javascript; charset=utf-8', '.mjs': 'text/javascript; charset=utf-8', '.css': 'text/css; charset=utf-8', '.svg': 'image/svg+xml' }
-const SENSITIVE = new Set(['/observe', '/focus', '/action', '/events', '/file', '/debug/last'])
+const SENSITIVE = new Set(['/observe', '/focus', '/action', '/behavior', '/events', '/file', '/debug/last'])
 const body = req => new Promise(res => { let s = ''; req.on('data', d => s += d); req.on('end', () => { try { res(JSON.parse(s || '{}')) } catch { res({}) } }) })
 const readable = p => { const f = resolve(p.startsWith('/') ? p : join(WS, p)); return [WS, ...config.materials].some(r => f.startsWith(r + '/')) ? f : null }
 const deny = (res, status, error) => { res.writeHead(status, { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store' }); res.end(error) }
@@ -467,6 +582,11 @@ const server = createServer(async (req, res) => {
     if (sensitive && !authorize(req, { token: TOKEN, port: PORT }).ok) return deny(res, 401, '需要本机令牌')
 
     if (req.method === 'POST' && p === '/observe') { onObserve(await body(req)).catch(e => insight({ src: '感知', text: e.message, verdict: 'error' })); return res.end('ok') }
+    if (req.method === 'POST' && p === '/behavior') {
+      const b = await body(req)
+      if (['counts', 'gesture', 'ax', 'access'].includes(b.kind)) behavior.ingest(b)
+      return res.end('ok')
+    }
     if (req.method === 'POST' && p === '/focus') {
       const b = await body(req); if (live.focus.bundle !== b.bundle) { focusSince = Date.now() } live.focus = { bundle: b.bundle, name: b.name }; live.screenAccess = b.screenAccess !== false
       if (live.eyes && !paused()) maybeAskConsent(b.bundle, b.name)
@@ -520,7 +640,7 @@ server.listen(PORT, '127.0.0.1', () => {
     } else console.log('（还没构建桌宠：sh scripts/build-native.sh）')
   }
   for (const c of state.cards.filter(c => c.kind === 'opportunity' && c.status === 'working')) { c.status = 'failed'; c.error = '上次处理被后台重启中断，请重试'; changed() }
-  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.status !== 'delegated' && !c.result)) expireCard(cd)
+  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.actionMode !== 'format' && c.status !== 'delegated' && !c.result)) expireCard(cd)
   for (const t of state.tasks.filter(t => t.status === 'running')) { t.status = 'blocked'; t.progress = '后台曾中断，请重试任务'; changed() }
   tick()
 })

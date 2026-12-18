@@ -6,6 +6,12 @@ export function opportunityMode(c) {
   return 'analysis' // 旧卡片不猜测为可操作界面
 }
 export function opportunityActions(c) {
+  if (c.actionMode === 'format') {
+    if (c.formatPhase === 'preview') return ['format-confirm', 'format-cancel']
+    if (c.formatPhase === 'done') return ['format-undo', 'dismiss']
+    if (c.formatPhase === 'undone') return ['dismiss']
+    return ['format-apply', 'dismiss']
+  }
   if (c.stale) return ['refresh', 'dismiss']
   if (c.status === 'delegated') return ['task', 'dismiss']
   if (c.execution === 'verified') return ['dismiss']
