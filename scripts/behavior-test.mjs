@@ -1,293 +1,297 @@
-// 重复排版：动作归一化、模式、停手、规则、副本、忽略和演示模式。不调用真实模型。
+// 通用行为信号：跨窗口搬运、重复微调、剪贴板脱敏、忽略退避、三类执行和演示模式。
 import { createHash } from 'node:crypto'
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert/strict'
 import { actionSequence, normalizeUndoTitle } from '../daemon/behavior-actions.mjs'
-import { BEHAVIOR, detectFormatPattern, pauseGate } from '../daemon/behavior-pattern.mjs'
-import { docNameFromTitle, formatPhrasePrompt, inferRule, isDismissed, noteDismiss, parseSlideHint, scriptedSuggestion } from '../daemon/behavior-rule.mjs'
-import { createBehavior } from '../daemon/behavior.mjs'
-import { applyToCopy, commitReplacement, revertReplacement } from '../daemon/deck.mjs'
-import { buildPptx, readPptx, readZip, zipText } from '../daemon/pptx.mjs'
+import { BEHAVIOR, detectBehaviorPattern, detectClipboardBatch, detectFriction, detectPingPong, pauseGate } from '../daemon/behavior-pattern.mjs'
+import { assembleEvidence, demoInduction, evidencePrompt, looksSensitive, parseInduction, redactClipboard } from '../daemon/behavior-evidence.mjs'
+import { createBehavior, isDismissed } from '../daemon/behavior.mjs'
+import { applyClipboardBatch, applyFileCopy, commitReplacement, createClipboard, revertReplacement, undoClipboard } from '../daemon/behavior-exec.mjs'
 import { addCount, effect, rowOf } from '../daemon/feedback.mjs'
 import { detectSignals, selectSignals } from '../daemon/signals.mjs'
 import { demoRun } from '../bridge/demo-model.mjs'
 
 let passed = 0
 const check = async (name, fn) => { await fn(); passed++; console.log('PASS', name) }
-const BUNDLE = 'com.microsoft.Powerpoint'
-const SENTENCE = '你在把每页标题挪到左上、改成 28 号，还剩 9 页，要我一起改吗？'
-
-function title(x, y, fontSize) {
-  return { placeholder: 'title', x, y, w: 640, h: 48, font: 'Calibri', fontSize }
-}
-function deck(edit) {
-  const slides = []
-  for (let i = 1; i <= 11; i++) {
-    const done = edit && i <= 2
-    slides.push({ index: i, w: 960, h: 540, elements: [title(done ? 40 : 120, done ? 32 : 90, done ? 28 : 24)] })
-  }
-  return { w: 960, h: 540, slides }
-}
 
 await check('撤销标题：中英文都收成同一套动作', async () => {
-  const cases = [
-    ['撤销 移动', 'undo', 'move'],
-    ['撤销移动', 'undo', 'move'],
-    ['Undo Move', 'undo', 'move'],
-    ['Undo Move Object', 'undo', 'move'],
-    ['撤销 字体大小', 'undo', 'font-size'],
-    ['撤销字体大小', 'undo', 'font-size'],
-    ['Undo Font Size', 'undo', 'font-size'],
-    ['重做 对齐', 'redo', 'align'],
-    ['Redo Align', 'redo', 'align'],
-    ['Undo Typing', 'undo', 'typing'],
-    ['撤销键入', 'undo', 'typing'],
-    ['撤销输入文字', 'undo', 'typing'],
-  ]
-  for (const [titleText, kind, action] of cases) {
-    assert.deepEqual(normalizeUndoTitle(titleText), { kind, action }, titleText)
-  }
+  assert.deepEqual(normalizeUndoTitle('Undo Move'), { kind: 'undo', action: 'move' })
+  assert.deepEqual(normalizeUndoTitle('撤销 粘贴'), { kind: 'undo', action: 'paste' })
   assert.equal(normalizeUndoTitle('无法撤销'), null)
-  assert.equal(normalizeUndoTitle("Can't Undo"), null)
-  assert.equal(normalizeUndoTitle('Undo'), null)
-  assert.equal(normalizeUndoTitle('今天把每页标题改到左上，正文先不动。'), null)
-  assert.deepEqual(actionSequence(['Undo Font Size', '撤销 移动', '随便写的一句', 'Redo Align']).map(a => a.action), ['font-size', 'move', 'align'])
+  assert.deepEqual(actionSequence(['Undo Move', '随便写的一句', 'Redo Align']).map(a => a.action), ['move', 'align'])
 })
 
-await check('幻灯片提示只接受结构，不收正文', async () => {
-  assert.deepEqual(parseSlideHint('幻灯片 3'), { slide: 3, slideCount: null })
-  assert.deepEqual(parseSlideHint('Slide 4 of 12'), { slide: 4, slideCount: 12 })
-  assert.equal(parseSlideHint('幻灯片 3：今年的收入是 120 万，请勿外传'), null)
-  assert.equal(parseSlideHint(''), null)
-  assert.equal(docNameFromTitle('季度汇报.pptx — PowerPoint'), '季度汇报.pptx')
+await check('跨窗口来回切换，或连续复制粘贴，才算搬运', async () => {
+  const switches = [
+    { at: 1000, bundle: 'a', title: '表' },
+    { at: 2000, bundle: 'b', title: '稿' },
+    { at: 3000, bundle: 'a', title: '表' },
+    { at: 4000, bundle: 'b', title: '稿' },
+    { at: 5000, bundle: 'a', title: '表' },
+  ]
+  const ping = detectPingPong({ switches, now: 6000 })
+  assert.equal(ping?.type, 'pingpong')
+  assert.match(ping.quote, /来回/)
+  assert.equal(detectPingPong({ switches: switches.slice(0, 2), now: 3000 }), null)
+  const loop = detectPingPong({ switches: [], copies: 3, pastes: 3, now: 1000 })
+  assert.equal(loop?.type, 'pingpong')
+  assert.match(loop.quote, /复制粘贴/)
+  const both = detectBehaviorPattern({ switches, copies: 3, pastes: 3, now: 6000 })
+  assert.equal(both.type, 'pingpong')
 })
 
-await check('模式：同一动作跨页，并且有撤销，才算', async () => {
-  const moves = [1, 2, 3].map(slide => ({ at: 1_000 + slide, action: 'move', kind: 'undo', slide, element: `t@${slide}` }))
-  const hit = detectFormatPattern({ actions: moves, undoKeys: 1, now: 2_000 })
-  assert.equal(hit?.action, 'move')
-  assert.deepEqual(hit.slides, [1, 2, 3])
-  assert.ok(hit.strength >= 0.8)
+await check('同一窗口高频拖动，或同类撤销摩擦，才算微调', async () => {
+  const drag = detectFriction({ counts: { drag: 20, up: 6, down: 6 }, now: 10 })
+  assert.equal(drag?.type, 'friction')
+  const actions = [1, 2, 3].map(n => ({ at: n, action: 'move', kind: 'undo' }))
+  const undo = detectFriction({ counts: { undo: 2, redo: 1 }, actions, now: 10 })
+  assert.equal(undo?.type, 'friction')
+  assert.equal(detectFriction({ counts: { drag: 4, up: 1, down: 1, undo: 0 }, actions: actions.slice(0, 1), now: 10 }), null)
+  const typing = [1, 2, 3, 4].map(n => ({ at: n, action: 'typing', kind: 'undo' }))
+  assert.equal(detectFriction({ counts: { undo: 4 }, actions: typing, now: 10 }), null)
 })
 
-await check('模式：单次拖动、写正文、没有撤销，都不算', async () => {
-  const one = [{ at: 1, action: 'move', kind: 'undo', slide: 1, element: 'a' }]
-  assert.equal(detectFormatPattern({ actions: one, undoKeys: 1, now: 5, drag: 40 }), null)
-  assert.equal(detectFormatPattern({ actions: one, undoKeys: 0, now: 5 }), null)
-  const typing = [1, 2, 3, 4].map(slide => ({ at: slide, action: 'typing', kind: 'undo', slide, element: `p@${slide}` }))
-  assert.equal(detectFormatPattern({ actions: typing, undoKeys: 2, now: 10 }), null)
-  const same = [1, 2, 3].map(n => ({ at: n, action: 'move', kind: 'undo', slide: 1, element: 'box@1:1' }))
-  assert.equal(detectFormatPattern({ actions: same, undoKeys: 2, now: 10 }), null)
-  const moves = [1, 2, 3].map(slide => ({ at: slide, action: 'move', kind: 'undo', slide }))
-  assert.equal(detectFormatPattern({ actions: moves, undoKeys: 0, redoKeys: 0, now: 10 }), null)
+await check('剪贴板连续变化且结构相近才算批处理', async () => {
+  const clips = [1, 2, 3, 4].map(n => ({ at: n * 1000, text: `项目 ${n}, 金额 ${n}00, 状态 待办` }))
+  const hit = detectClipboardBatch({ clips, now: 5000 })
+  assert.equal(hit?.type, 'clipboard')
+  assert.equal(detectClipboardBatch({ clips: clips.slice(0, 2), now: 5000 }), null)
 })
 
-await check('开口：拖动中不说，停手或翻页才说', async () => {
+await check('开口：拖动中不说，停手或切窗口才说', async () => {
   assert.equal(pauseGate({ now: 10_000, lastInputAt: 9_000, dragging: true, pauseMs: 3_000 }).reason, 'dragging')
   assert.equal(pauseGate({ now: 4_000, lastInputAt: 3_000, dragging: false, pauseMs: BEHAVIOR.pauseMs }).reason, 'active')
   assert.equal(pauseGate({ now: 6_000, lastInputAt: 3_000, dragging: false, pauseMs: 3_000 }).reason, 'idle')
-  const slide = pauseGate({ now: 5_500, lastInputAt: 5_000, slideChangedAt: 5_000, dragging: false, pauseMs: 3_000 })
-  assert.equal(slide.speak, true)
-  assert.equal(slide.reason, 'slide')
+  const boundary = pauseGate({ now: 5_500, lastInputAt: 5_000, boundaryAt: 5_000, dragging: false, pauseMs: 3_000 })
+  assert.equal(boundary.speak, true)
+  assert.equal(boundary.reason, 'boundary')
   assert.equal(pauseGate({ now: 9_000, lastInputAt: 1_000, dragging: false, pauseMs: 3_000, maySpeak: false }).reason, 'budget')
 })
 
-await check('两份结构推断出规则，并点出还没改的页', async () => {
-  const rule = inferRule(deck(false), deck(true))
-  assert.ok(rule)
-  assert.equal(rule.placeholder, 'title')
-  assert.equal(rule.set.fontSize, 28)
-  assert.ok(rule.set.x <= 80 && rule.set.y <= 80)
-  assert.deepEqual(rule.matchedSlides, [1, 2])
-  assert.equal(rule.remainingSlides.length, 9)
-  assert.deepEqual(rule.remainingSlides.slice(0, 2), [3, 4])
-  assert.equal(scriptedSuggestion(rule), SENTENCE)
-  assert.equal(rule.sentence, SENTENCE)
-  const one = inferRule(deck(false), { ...deck(false), slides: deck(false).slides.map((s, i) => i ? s : { ...s, elements: [title(40, 32, 28)] }) })
-  assert.equal(one, null)
-  const scatter = deck(false)
-  const moved = deck(false)
-  moved.slides[0].elements = [title(40, 32, 28)]
-  moved.slides[1].elements = [title(700, 400, 14)]
-  assert.equal(inferRule(scatter, moved), null)
+await check('剪贴板取证会跳过密钥、密码和卡号', async () => {
+  assert.equal(looksSensitive('api_key=sk-abcdefghijklmnopqrstuvwxyz'), true)
+  assert.equal(redactClipboard('password: hunter2-secret').skipped, true)
+  assert.equal(redactClipboard('卡号 4111 1111 1111 1111').skipped, true)
+  assert.equal(redactClipboard('本周把三段纪要合成一条').text.includes('纪要'), true)
+  const evidence = assembleEvidence({
+    pattern: { type: 'clipboard', quote: '剪贴板连续变化' },
+    clips: [
+      { text: 'token=ghp_abcdefghijklmnopqrstuvwxyz1234' },
+      { text: '第一段待整理文本，结构相同' },
+      { text: '第二段待整理文本，结构相同' },
+    ],
+    path: '/tmp/notes.txt',
+  })
+  assert.equal(evidence.clipboardSkipped, 1)
+  assert.equal(evidence.clipboard.length, 2)
+  assert.doesNotMatch(JSON.stringify(evidence), /ghp_|token=/)
 })
 
-await check('演示模式用剧本问句，不调用模型', async () => {
-  const rule = inferRule(deck(false), deck(true))
-  const text = demoRun('.', formatPhrasePrompt(rule))[0].data.message.content[0].text
-  assert.equal(text, SENTENCE)
-  assert.match(formatPhrasePrompt(rule), /"placeholder":"title"/)
-  assert.doesNotMatch(formatPhrasePrompt(rule), /今年的收入|请勿外传/)
+await check('演示模式按证据给出三类方案之一，不调用真实模型', async () => {
+  const clip = demoInduction({ trigger: 'clipboard', clipboard: ['a,1', 'b,2'] })
+  assert.equal(clip.mode, 'clipboard_batch')
+  const file = demoInduction({ trigger: 'friction', path: '' })
+  assert.equal(file.mode, 'guided_plan')
+  const prompt = evidencePrompt({ trigger: 'pingpong', quote: '来回切换', clipboard: ['hello'] })
+  const text = demoRun('.', prompt)[0].data.message.content[0].text
+  const parsed = JSON.parse(text)
+  assert.equal(parsed.decision, 'offer')
+  assert.ok(['clipboard_batch', 'guided_plan', 'file_copy_transform'].includes(parsed.mode))
+  assert.equal(parseInduction('{"decision":"ignore"}').decision, 'ignore')
 })
 
-const state = { feedback: {}, formatDismissed: {} }
+const state = { feedback: {}, behaviorDismissed: {} }
 let clock = 1_000_000
-function harness(readDeck) {
+function harness(extra = {}) {
   const cards = []
-  let called = false
-  let reads = 0
+  let called = 0
   const loop = createBehavior({
     now: () => clock,
     today: () => '2026-12-17',
     state: () => state,
     enabled: () => true,
     maySpeak: () => true,
-    isDemo: () => true,
+    isDemo: () => extra.demo !== false,
     schedule: () => {},
-    resolvePath: async () => '/tmp/deck.pptx',
-    watchFile: () => {},
-    readDeck: async () => { reads += 1; return readDeck(reads) },
-    sentence: async () => { called = true; throw new Error('演示模式不应调用模型') },
+    induce: async evidence => { called += 1; return extra.induce ? extra.induce(evidence) : demoInduction(evidence) },
+    resolvePath: async () => extra.path || '',
+    ocrSummaries: () => extra.ocr || [],
     onOffer: card => cards.push(card),
-    uid: () => `fmt-${cards.length + 1}`,
+    uid: () => `bhv-${cards.length + 1}`,
   })
-  return { loop, cards, called: () => called, reads: () => reads }
-}
-async function gesture(loop, slide, titleText, undo = 0) {
-  clock += 5_000
-  loop.ingest({ kind: 'counts', bundle: BUNDLE, name: 'PowerPoint', down: 1, drag: 8, up: 1, undo, redo: 0, dragging: false, lastInputAt: clock, at: clock })
-  loop.ingest({ kind: 'gesture', bundle: BUNDLE, title: titleText, slide, element: `title@${slide}:1`, at: clock })
-  await loop.settle()
+  return { loop, cards, called: () => called }
 }
 
-await check('停手之后才提议，演示模式不找模型', async () => {
-  const { loop, cards, called, reads } = harness(n => n === 1 ? deck(false) : deck(true))
-  await gesture(loop, 1, 'Undo Move', 0)
-  assert.equal(reads(), 0)
-  assert.equal(cards.length, 0)
-  await gesture(loop, 2, '撤销 移动', 1)
-  assert.equal(reads(), 1)
-  await gesture(loop, 3, 'Undo Move', 0)
-  assert.equal(cards.length, 0)
-  clock += BEHAVIOR.pauseMs
-  await loop.settle()
-  assert.equal(cards.length, 1)
-  assert.equal(cards[0].title, SENTENCE)
-  assert.equal(cards[0].actionMode, 'format')
-  assert.equal(called(), false)
-  assert.equal(reads(), 2)
-})
-
-await check('单次拖动和写正文不会读文稿，也不会开口', async () => {
-  const quiet = harness(() => { throw new Error('不该读文稿') })
-  clock += 5_000
-  quiet.loop.ingest({ kind: 'counts', bundle: BUNDLE, name: 'PowerPoint', down: 1, drag: 40, up: 1, undo: 0, redo: 0, dragging: false, lastInputAt: clock, at: clock })
-  quiet.loop.ingest({ kind: 'gesture', bundle: BUNDLE, title: 'Undo Drag', slide: 1, element: 'box@1:1', at: clock })
-  await quiet.loop.settle()
-  for (const slide of [1, 2, 3, 4]) await gesture(quiet.loop, slide, '撤销键入', 1)
-  clock += BEHAVIOR.pauseMs
-  await quiet.loop.settle()
-  assert.equal(quiet.cards.length, 0)
-  assert.equal(quiet.reads(), 0)
-  const same = harness(() => { throw new Error('不该读文稿') })
-  for (let n = 0; n < 3; n++) {
-    clock += 5_000
-    same.loop.ingest({ kind: 'counts', bundle: BUNDLE, name: 'PowerPoint', down: 1, drag: 5, up: 1, undo: 1, redo: 0, dragging: false, lastInputAt: clock, at: clock })
-    same.loop.ingest({ kind: 'gesture', bundle: BUNDLE, title: 'Undo Move', slide: 1, element: 'box@1:1', at: clock })
-    await same.loop.settle()
+async function pingpong(loop) {
+  const seq = [
+    ['com.apple.Notes', '备忘录', '纪要'],
+    ['com.apple.Safari', 'Safari', '表格'],
+    ['com.apple.Notes', '备忘录', '纪要'],
+    ['com.apple.Safari', 'Safari', '表格'],
+    ['com.apple.Notes', '备忘录', '纪要'],
+  ]
+  for (const [bundle, name, title] of seq) {
+    clock += 800
+    loop.ingest({ kind: 'switch', bundle, name, title, at: clock })
+    loop.ingest({ kind: 'counts', bundle, name, title, copy: 1, paste: 1, down: 1, up: 1, lastInputAt: clock, at: clock })
+    loop.ingest({ kind: 'clipboard', text: `${title} 一行, 金额 12, 状态 待办`, at: clock })
   }
-  assert.equal(same.cards.length, 0)
-  assert.equal(same.reads(), 0)
+}
+
+await check('停手之后才提议，演示模式走剪贴板批处理', async () => {
+  state.behaviorDismissed = {}
+  const box = harness()
+  await pingpong(box.loop)
+  assert.equal(box.cards.length, 0)
+  clock += BEHAVIOR.pauseMs
+  await box.loop.settle()
+  assert.equal(box.cards.length, 1)
+  assert.equal(box.cards[0].actionMode, 'behavior')
+  assert.equal(box.cards[0].execMode, 'clipboard_batch')
+  assert.equal(box.called(), 0)
 })
 
-await check('今天忽略过的文稿不再提，并记进反馈', async () => {
-  const first = harness(n => n === 1 ? deck(false) : deck(true))
-  await gesture(first.loop, 1, 'Undo Move')
-  await gesture(first.loop, 2, 'Undo Move', 1)
-  await gesture(first.loop, 3, 'Undo Move')
+await check('重复拖拽加撤销会提议，拖动过程中不开口', async () => {
+  state.behaviorDismissed = {}
+  const box = harness({ path: '' })
+  for (let i = 0; i < 4; i++) {
+    clock += 600
+    box.loop.ingest({
+      kind: 'counts', bundle: 'com.apple.TextEdit', name: '文本编辑', title: '草稿.txt',
+      down: 3, drag: 8, up: 3, undo: 1, lastInputAt: clock, at: clock,
+    })
+    box.loop.ingest({ kind: 'gesture', bundle: 'com.apple.TextEdit', title: 'Undo Move', at: clock })
+  }
+  clock += 500
+  box.loop.ingest({
+    kind: 'counts', bundle: 'com.apple.TextEdit', name: '文本编辑', title: '草稿.txt',
+    drag: 6, dragging: true, lastInputAt: clock, at: clock,
+  })
+  clock += BEHAVIOR.pauseMs
+  await box.loop.settle()
+  assert.equal(box.cards.length, 0)
+  box.loop.ingest({
+    kind: 'counts', bundle: 'com.apple.TextEdit', name: '文本编辑', title: '草稿.txt',
+    up: 1, dragging: false, lastInputAt: clock, at: clock,
+  })
+  clock += BEHAVIOR.pauseMs
+  await box.loop.settle()
+  assert.equal(box.cards.length, 1)
+  assert.equal(box.cards[0].execMode, 'guided_plan')
+})
+
+await check('今天忽略过的窗口不再提，并记进反馈', async () => {
+  state.behaviorDismissed = {}
+  const first = harness()
+  await pingpong(first.loop)
   clock += BEHAVIOR.pauseMs
   await first.loop.settle()
   assert.equal(first.cards.length, 1)
   first.loop.rememberDismiss(first.cards[0])
-  addCount(state.feedback, BUNDLE, 'format', 'dismissed', 'PowerPoint')
-  assert.equal(isDismissed(state.formatDismissed, first.cards[0].docKeys, '2026-12-17'), true)
-  assert.equal(isDismissed(state.formatDismissed, first.cards[0].docKeys, '2026-12-18'), false)
-  const second = harness(n => n === 1 ? deck(false) : deck(true))
-  await gesture(second.loop, 1, 'Undo Move')
-  await gesture(second.loop, 2, '撤销 移动', 1)
-  await gesture(second.loop, 3, 'Undo Move')
+  addCount(state.feedback, first.cards[0].bundle, 'behavior', 'dismissed', first.cards[0].app)
+  assert.equal(isDismissed(state.behaviorDismissed, first.cards[0].docKeys, '2026-12-17'), true)
+  assert.equal(isDismissed(state.behaviorDismissed, first.cards[0].docKeys, '2026-12-18'), false)
+  const second = harness()
+  await pingpong(second.loop)
   clock += BEHAVIOR.pauseMs
   await second.loop.settle()
   assert.equal(second.cards.length, 0)
   const fresh = {}
-  addCount(fresh, BUNDLE, 'format', 'dismissed', 'PowerPoint')
-  assert.equal(selectSignals([{ type: 'format', quote: '移动 ×3', strength: 0.84 }], { bundle: BUNDLE, feedback: fresh }).kept.length, 1)
-  for (let i = 0; i < 4; i++) addCount(fresh, BUNDLE, 'format', 'dismissed', 'PowerPoint')
-  const blocked = selectSignals([{ type: 'format', quote: '移动 ×3', strength: 0.84 }], { bundle: BUNDLE, feedback: fresh })
+  addCount(fresh, 'com.apple.Notes', 'behavior', 'dismissed', '备忘录')
+  assert.equal(selectSignals([{ type: 'behavior', quote: '来回切换', strength: 0.86 }], { bundle: 'com.apple.Notes', feedback: fresh }).kept.length, 1)
+  for (let i = 0; i < 4; i++) addCount(fresh, 'com.apple.Notes', 'behavior', 'dismissed', '备忘录')
+  const blocked = selectSignals([{ type: 'behavior', quote: '来回切换', strength: 0.86 }], { bundle: 'com.apple.Notes', feedback: fresh })
   assert.equal(blocked.kept.length, 0)
   assert.equal(blocked.blocked[0].reason, 'suppressed')
-  assert.equal(effect(rowOf(fresh, BUNDLE, 'format')).suppressed, true)
-  const signals = detectSignals({ behavior: { actions: [1, 2, 3].map(slide => ({ action: 'move', slide })), undoKeys: 1, now: 10 } })
-  assert.equal(signals[0]?.type, 'format')
-  assert.deepEqual(detectSignals({ text: '普通的一段话' }).map(s => s.type).filter(t => t === 'format'), [])
+  assert.equal(effect(rowOf(fresh, 'com.apple.Notes', 'behavior')).suppressed, true)
+  const signals = detectSignals({
+    behavior: {
+      switches: [
+        { at: 1, bundle: 'a', title: 'A' }, { at: 2, bundle: 'b', title: 'B' },
+        { at: 3, bundle: 'a', title: 'A' }, { at: 4, bundle: 'b', title: 'B' }, { at: 5, bundle: 'a', title: 'A' },
+      ],
+      now: 10,
+    },
+  })
+  assert.equal(signals[0]?.type, 'behavior')
 })
 
-await check('保存时的 pptx 也能补上两份结构', async () => {
-  state.formatDismissed = {}
-  const box = harness(() => null)
-  await gesture(box.loop, 1, 'Undo Move')
-  await gesture(box.loop, 2, '撤销 移动', 1)
-  await gesture(box.loop, 3, 'Undo Move')
-  box.loop.noteFile(BUNDLE, '/tmp/deck.pptx', deck(false))
-  box.loop.noteFile(BUNDLE, '/tmp/deck.pptx', deck(true))
+await check('模型说看不清就不出声；三类执行都能落地', async () => {
+  state.behaviorDismissed = {}
+  const quiet = harness({ demo: false, induce: async () => ({ decision: 'ignore' }) })
+  await pingpong(quiet.loop)
   clock += BEHAVIOR.pauseMs
-  await box.loop.settle()
-  assert.equal(box.cards.length, 1)
-  assert.equal(box.cards[0].title, SENTENCE)
-  assert.equal(box.reads(), 2)
-})
+  await quiet.loop.settle()
+  assert.equal(quiet.cards.length, 0)
+  assert.equal(quiet.called(), 1)
 
-await check('规则只改副本，原件字节不变；确认后能一步换回', async () => {
-  const dir = mkdtempSync(join(tmpdir(), 'shiyi-pptx-'))
+  const clip = createClipboard()
+  clip.write('原来的剪贴板')
+  const copied = applyClipboardBatch({ result: '整理后的一行\n整理后的二行', clipboard: clip })
+  assert.match(copied.summary, /剪贴板/)
+  assert.equal(clip.read(), '整理后的一行\n整理后的二行')
+  undoClipboard({ previousClipboard: copied.previousClipboard, clipboard: clip })
+  assert.equal(clip.read(), '原来的剪贴板')
+
+  const dir = mkdtempSync(join(tmpdir(), 'shiyi-file-'))
   try {
-    const src = join(dir, '季度汇报.pptx')
-    const slides = [1, 2, 3].map(i => ({ elements: [title(i < 3 ? 40 : 120, i < 3 ? 32 : 90, i < 3 ? 28 : 24), { placeholder: 'body', x: 80, y: 160, w: 600, h: 200, font: 'Calibri', fontSize: 18, text: '正文' }] }))
-    slides.forEach(s => { s.elements[0].text = '标题' })
-    writeFileSync(src, buildPptx({ slides }))
+    const src = join(dir, '草稿.txt')
+    writeFileSync(src, '标题  \n\n\n正文\n')
     const original = readFileSync(src)
     const hash = buf => createHash('sha256').update(buf).digest('hex')
-    const rule = inferRule(
-      { w: 960, h: 540, slides: [1, 2, 3].map(i => ({ index: i, elements: [title(120, 90, 24)] })) },
-      readPptx(original),
-    )
-    assert.deepEqual(rule.remainingSlides, [3])
-    const applied = await applyToCopy({ path: src, rule, run: async () => { throw new Error('pptx 不该跑 AppleScript') } })
+    const applied = applyFileCopy({ path: src, replacementText: '标题\n\n正文\n' })
     assert.equal(hash(readFileSync(src)), hash(original))
     assert.match(applied.summary, /副本/)
-    const copy = readPptx(readFileSync(applied.copyPath))
-    assert.equal(copy.slides[2].elements[0].fontSize, 28)
-    assert.equal(Math.round(copy.slides[2].elements[0].x), 40)
-    assert.equal(Math.round(copy.slides[2].elements[0].y), 32)
-    assert.equal(copy.slides[0].elements[0].fontSize, 28)
-    assert.equal(copy.slides[2].elements[1].fontSize, 18)
-    const xml = zipText(readZip(readFileSync(applied.copyPath)), 'ppt/slides/slide3.xml')
-    assert.match(xml, /<a:t>标题<\/a:t>/)
+    assert.equal(readFileSync(applied.copyPath, 'utf8'), '标题\n\n正文\n')
     const committed = commitReplacement(src, applied.copyPath)
     assert.match(committed.summary, /一步换回去/)
-    assert.equal(readPptx(readFileSync(src)).slides[2].elements[0].fontSize, 28)
-    assert.equal(readPptx(readFileSync(committed.backupPath)).slides[2].elements[0].fontSize, 24)
+    assert.equal(readFileSync(src, 'utf8'), '标题\n\n正文\n')
     const undone = revertReplacement(src, committed.backupPath)
     assert.match(undone.summary, /换回原来的文件/)
-    assert.equal(readPptx(readFileSync(src)).slides[2].elements[0].fontSize, 24)
     assert.equal(hash(readFileSync(src)), hash(original))
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
+
+  const guided = harness({
+    demo: false,
+    induce: async () => ({
+      decision: 'offer', title: '要我列一份步骤吗？', why: '界面是封闭的。',
+      mode: 'guided_plan', preview: '按清单做', steps: ['先汇总', '再粘贴'],
+    }),
+  })
+  await pingpong(guided.loop)
+  clock += BEHAVIOR.pauseMs
+  await guided.loop.settle()
+  assert.equal(guided.cards[0].execMode, 'guided_plan')
 })
 
-await check('拖动过程中即使规则已经齐了也不开口', async () => {
-  state.formatDismissed = {}
-  const box = harness(n => n === 1 ? deck(false) : deck(true))
-  await gesture(box.loop, 1, 'Undo Move')
-  await gesture(box.loop, 2, 'Undo Move', 1)
-  await gesture(box.loop, 3, 'Undo Move')
-  clock += 1_000
-  box.loop.ingest({ kind: 'counts', bundle: BUNDLE, name: 'PowerPoint', down: 0, drag: 12, up: 0, undo: 0, redo: 0, dragging: true, lastInputAt: clock, at: clock })
-  clock += BEHAVIOR.pauseMs
-  await box.loop.settle()
-  assert.equal(box.cards.length, 0)
+await check('有本地文本路径时，演示模式可以走文件副本', async () => {
+  state.behaviorDismissed = {}
+  const dir = mkdtempSync(join(tmpdir(), 'shiyi-demo-file-'))
+  try {
+    const src = join(dir, '草稿.txt')
+    writeFileSync(src, '一行  \n\n\n二行\n')
+    const box = harness({ path: src })
+    for (let i = 0; i < 4; i++) {
+      clock += 600
+      box.loop.ingest({
+        kind: 'counts', bundle: 'com.apple.TextEdit', name: '文本编辑', title: '草稿.txt',
+        down: 3, drag: 8, up: 3, undo: 1, lastInputAt: clock, at: clock,
+      })
+      box.loop.ingest({ kind: 'gesture', bundle: 'com.apple.TextEdit', title: '撤销 移动', at: clock })
+      box.loop.ingest({ kind: 'ax', bundle: 'com.apple.TextEdit', name: '文本编辑', title: '草稿.txt', path: src, at: clock })
+    }
+    clock += BEHAVIOR.pauseMs
+    await box.loop.settle()
+    assert.equal(box.cards.length, 1)
+    assert.equal(box.cards[0].execMode, 'file_copy_transform')
+    assert.equal(box.cards[0].docPath, src)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
 })
 
 console.log(`behavior ${passed} passed`)

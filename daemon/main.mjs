@@ -2,7 +2,7 @@
 // 拾遗 daemon：看允许的应用 → 判断要不要帮忙 → 准备结果或执行交办的任务。
 //   node daemon/main.mjs [--port 7801] [--no-pet] [--debug]
 import { createServer } from 'node:http'
-import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync, watch } from 'node:fs'
+import { readFileSync, existsSync, statSync, mkdirSync, writeFileSync } from 'node:fs'
 import { join, dirname, extname, resolve, sep } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { execFile, spawn } from 'node:child_process'
@@ -15,10 +15,10 @@ import { opportunityMode } from '../pet/action-policy.mjs'
 import { inspect, digest, executePlan } from './actions.mjs'
 import { appInfo, NEVER, ocrText, fingerprint } from './perceive.mjs'
 import { createChangeGate } from './page-change.mjs'
-import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask, phraseFormat } from './agent.mjs'
+import { writeHandbook, shutdownAgents, safe, judgeOpportunity, reviewContext, planAction, executeTask, induceBehavior } from './agent.mjs'
 import { createBehavior } from './behavior.mjs'
-import { applyToCopy, commitReplacement, discardCopy, frontDeckPath, readFrontDeck, revertReplacement } from './deck.mjs'
-import { readPptx } from './pptx.mjs'
+import { applyClipboardBatch, applyFileCopy, commitReplacement, createClipboard, discardCopy, guidedPreview, revertReplacement, undoClipboard } from './behavior-exec.mjs'
+import { safeLocalPath } from './behavior-evidence.mjs'
 import { authorize, loadToken, originAllowed, writeDaemonInfo } from './auth.mjs'
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..')
@@ -96,21 +96,17 @@ function expireCard(cd) {
   cd.plan = null
 }
 
-const watchedDecks = new Set()
-// macOS 上 fs.watch 走 FSEvents，只订阅已经打开的那一个 pptx，不扫目录。
-function watchDeck(s) {
-  if (!s?.path || !/\.pptx$/i.test(s.path) || watchedDecks.has(s.path)) return
-  watchedDecks.add(s.path)
-  try {
-    const watcher = watch(s.path, { persistent: false }, () => {
-      clearTimeout(watcher._timer)
-      watcher._timer = setTimeout(() => {
-        try { behavior.noteFile(s.bundle, s.path, readPptx(readFileSync(s.path))) }
-        catch { /* 文件可能正在写入 */ }
-      }, 500)
+const nativeBin = process.env.SHIYI_NATIVE_BINARY || join(ROOT, 'native/build/Shiyi.app/Contents/MacOS/Shiyi')
+const clipboard = createClipboard()
+function resolveDocumentPath() {
+  if (process.env.SHIYI_DRY || !existsSync(nativeBin)) return Promise.resolve('')
+  return new Promise(resolve => {
+    execFile(nativeBin, ['--document'], { timeout: 4000 }, (err, out) => {
+      if (err) return resolve('')
+      try { resolve(safeLocalPath(JSON.parse(String(out || '{}')).path) || '') }
+      catch { resolve('') }
     })
-    watcher.on('error', () => watchedDecks.delete(s.path))
-  } catch { watchedDecks.delete(s.path) }
+  })
 }
 const behavior = createBehavior({
   now: () => Date.now(),
@@ -120,32 +116,43 @@ const behavior = createBehavior({
   pauseMs: () => (Number(config.behaviorPauseSec) || 3) * 1000,
   maySpeak,
   isDemo: () => isDemoMode(),
-  resolvePath: s => frontDeckPath(s.bundle),
-  readDeck: s => readFrontDeck({ bundle: s.bundle, path: s.path }),
-  watchFile: watchDeck,
-  sentence: async rule => {
-    if (!mayJudge()) return rule.sentence
+  resolvePath: () => resolveDocumentPath(),
+  ocrSummaries: s => {
+    const out = []
+    const seen = new Set()
+    for (const bundle of [s.bundle, live.focus.bundle, ...Object.keys(config.apps || {})]) {
+      if (!bundle || seen.has(bundle) || config.apps[bundle] !== 'on') continue
+      seen.add(bundle)
+      const page = pages.get(bundle)
+      if (page?.text) out.push({ app: page.app, text: page.text.slice(-500) })
+      if (out.length >= 3) break
+    }
+    return out
+  },
+  frameMeta: () => lastObs ? [{ app: lastObs.app, at: live.lastObserveAt, hash: String(lastObs.bundle || '') }] : [],
+  induce: async evidence => {
+    if (!mayJudge()) return { decision: 'ignore' }
     judged()
-    return phraseFormat(rule)
+    return induceBehavior(evidence)
   },
   onOffer: suggestion => {
     if (!maySpeak()) return
     spoke()
     settle(suggestion, 'shown')
     card(suggestion)
-    insight({ src: suggestion.app, text: suggestion.title, verdict: 'speak', layer: '重复排版', signals: '排版' })
+    insight({ src: suggestion.app, text: suggestion.title, verdict: 'speak', layer: '行为信号', signals: '行为' })
   },
   onQuiet: (s, reason) => {
-    const text = reason === 'suppressed' ? '这类排版建议已暂停' : reason === 'budget' ? '这一小时开口次数用完了' : '先不提'
-    rememberQuiet({ app: s.app || '幻灯片', kind: 'unsignaled', layer: '重复排版', text })
+    const text = reason === 'suppressed' ? '这类行为建议已暂停' : reason === 'budget' ? '这一小时开口次数用完了' : reason === 'ignore' ? '看过证据后先不提' : '先不提'
+    rememberQuiet({ app: s.app || '当前应用', kind: 'unsignaled', layer: '行为信号', text })
   },
-  onError: err => insight({ src: '排版', text: String(err?.message || err), verdict: 'error', layer: '重复排版' }),
+  onError: err => insight({ src: '行为', text: String(err?.message || err), verdict: 'error', layer: '行为信号' }),
   onAccess: event => {
     if (event.input != null) live.inputAccess = !!event.input
     if (event.accessibility != null) live.axAccess = !!event.accessibility
     changed()
   },
-  uid: () => uid('fmt'),
+  uid: () => uid('bhv'),
 })
 
 const signalGate = signalHooks({
@@ -300,35 +307,56 @@ const sh = (cmd, a) => process.env.SHIYI_DRY
 
 function taskById(id) { return id ? state.tasks.find(t => t.id === id) : null }
 
-async function onFormat(a) {
-  const cd = state.cards.find(x => x.id === a.cardId && x.actionMode === 'format')
+async function onBehavior(a) {
+  const cd = state.cards.find(x => x.id === a.cardId && x.actionMode === 'behavior')
   if (!cd) return
-  if (a.type === 'format-cancel') {
+  if (a.type === 'behavior-cancel') {
     discardCopy(cd.copyPath)
     behavior.rememberDismiss(cd)
     dropCard(cd.id)
     return
   }
-  if (a.type === 'format-apply') {
-    if (cd.formatPhase && cd.formatPhase !== 'offer') return
+  if (a.type === 'behavior-apply') {
+    if (cd.behaviorPhase && cd.behaviorPhase !== 'offer') return
     settle(cd, 'accepted')
     cd.status = 'working'
     cd.error = ''
     changed()
-    const result = await applyToCopy({ path: cd.docPath, rule: cd.rule })
+    if (cd.execMode === 'clipboard_batch') {
+      const result = applyClipboardBatch({ result: cd.clipboardResult || cd.preview, clipboard })
+      cd.status = 'suggested'
+      if (result.error) { cd.error = result.error; changed(); return }
+      cd.behaviorPhase = 'copied'
+      cd.previousClipboard = result.previousClipboard
+      cd.title = result.summary
+      cd.why = '需要的话可以撤回到原来的剪贴板。'
+      changed()
+      return
+    }
+    if (cd.execMode === 'file_copy_transform') {
+      const result = applyFileCopy({ path: cd.docPath, replacementText: cd.replacementText })
+      cd.status = 'suggested'
+      if (result.error) { cd.error = result.error; changed(); return }
+      cd.behaviorPhase = 'preview'
+      cd.copyPath = result.copyPath
+      cd.preview = result.preview
+      cd.title = result.summary
+      cd.why = '看过副本之后再决定。确认替换时，原来的文件会留成旁边的备份，可以一步换回去。'
+      changed()
+      return
+    }
     cd.status = 'suggested'
-    if (result.error) { cd.error = result.error; changed(); return }
-    cd.formatPhase = 'preview'
-    cd.copyPath = result.copyPath
-    cd.title = result.summary
-    cd.why = '看过副本之后再决定。确认替换时，原来的文件会留成旁边的备份，可以一步换回去。'
+    cd.behaviorPhase = 'guided'
+    cd.preview = guidedPreview(cd.steps)
+    cd.title = '按这份清单做即可，我不会替你点击。'
+    cd.why = '当前界面不方便直接改数据。'
     changed()
     return
   }
-  if (a.type === 'format-confirm') {
+  if (a.type === 'behavior-confirm') {
     const result = commitReplacement(cd.docPath, cd.copyPath)
     if (result.error) { cd.error = result.error; if (result.backupPath) cd.backupPath = result.backupPath; changed(); return }
-    cd.formatPhase = 'done'
+    cd.behaviorPhase = 'done'
     cd.backupPath = result.backupPath
     cd.title = result.summary
     cd.why = '原件已经换成改好的版本。'
@@ -336,10 +364,19 @@ async function onFormat(a) {
     changed()
     return
   }
-  if (a.type === 'format-undo') {
+  if (a.type === 'behavior-undo') {
+    if (cd.execMode === 'clipboard_batch') {
+      const result = undoClipboard({ previousClipboard: cd.previousClipboard, clipboard })
+      cd.behaviorPhase = 'undone'
+      cd.title = result.summary
+      cd.why = ''
+      cd.error = ''
+      changed()
+      return
+    }
     const result = revertReplacement(cd.docPath, cd.backupPath)
     if (result.error) { cd.error = result.error; changed(); return }
-    cd.formatPhase = 'undone'
+    cd.behaviorPhase = 'undone'
     cd.title = result.summary
     cd.why = ''
     cd.error = ''
@@ -415,16 +452,16 @@ async function onAction(a) {
       live.eyes = !!a.on
       insight({ src: '你', text: a.on ? '睁眼' : '闭眼：什么都不看', verdict: a.on ? 'remember' : 'private' })
       break
-    case 'format-apply':
-    case 'format-confirm':
-    case 'format-cancel':
-    case 'format-undo':
-      await onFormat(a)
+    case 'behavior-apply':
+    case 'behavior-confirm':
+    case 'behavior-cancel':
+    case 'behavior-undo':
+      await onBehavior(a)
       break
     case 'dismiss': {
       const cd = state.cards.find(x => x.id === a.cardId)
-      if (cd?.actionMode === 'format') {
-        if (cd.formatPhase === 'preview') discardCopy(cd.copyPath)
+      if (cd?.actionMode === 'behavior') {
+        if (cd.behaviorPhase === 'preview') discardCopy(cd.copyPath)
         behavior.rememberDismiss(cd)
       }
       if (cd?.status === 'suggested' && !cd.result && !cd.feedbackSettled) settle(cd, 'dismissed')
@@ -512,7 +549,7 @@ async function onAction(a) {
       if (Array.isArray(p.userAliases)) patch.userAliases = [...new Set(p.userAliases.map(x => String(x).trim()).filter(x => x.length >= 1 && x.length <= 32))].slice(0, 8)
       if (p.behaviorWatch != null) patch.behaviorWatch = !!p.behaviorWatch
       saveConfig(patch)
-      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹', userAliases: '你的称呼', behaviorWatch: '重复排版' })[k]).join('、')}`, verdict: 'remember' })
+      insight({ src: '设置', text: `改了：${Object.keys(patch).map(k => ({ captureIntervalSec: '截图间隔', morningAt: '明早时间', wrapUpAt: '收尾时间', speakBudgetPerHour: '每小时最多开口', judgeBudgetPerHour: '每小时最多判断页面', judgeStableSec: '页面稳定后再判断', minNewChars: '新内容至少这么多字才判断', materials: '材料文件夹', userAliases: '你的称呼', behaviorWatch: '重复操作' })[k]).join('、')}`, verdict: 'remember' })
       break
     }
     case 'pause': {
@@ -584,7 +621,7 @@ const server = createServer(async (req, res) => {
     if (req.method === 'POST' && p === '/observe') { onObserve(await body(req)).catch(e => insight({ src: '感知', text: e.message, verdict: 'error' })); return res.end('ok') }
     if (req.method === 'POST' && p === '/behavior') {
       const b = await body(req)
-      if (['counts', 'gesture', 'ax', 'access'].includes(b.kind)) behavior.ingest(b)
+      if (['counts', 'gesture', 'ax', 'access', 'switch', 'clipboard'].includes(b.kind)) behavior.ingest(b)
       return res.end('ok')
     }
     if (req.method === 'POST' && p === '/focus') {
@@ -640,7 +677,7 @@ server.listen(PORT, '127.0.0.1', () => {
     } else console.log('（还没构建桌宠：sh scripts/build-native.sh）')
   }
   for (const c of state.cards.filter(c => c.kind === 'opportunity' && c.status === 'working')) { c.status = 'failed'; c.error = '上次处理被后台重启中断，请重试'; changed() }
-  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.actionMode !== 'format' && c.status !== 'delegated' && !c.result)) expireCard(cd)
+  for (const cd of state.cards.filter(c => c.kind === 'opportunity' && c.actionMode !== 'behavior' && c.status !== 'delegated' && !c.result)) expireCard(cd)
   for (const t of state.tasks.filter(t => t.status === 'running')) { t.status = 'blocked'; t.progress = '后台曾中断，请重试任务'; changed() }
   tick()
 })

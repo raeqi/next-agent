@@ -62,8 +62,9 @@ func readDaemonLink() -> DaemonLink {
     return DaemonLink(base: URL(string: "http://127.0.0.1:\(port)")!, token: token)
 }
 
-/// 输入监测只计次数：按下、拖动、松开，以及 ⌘Z / ⇧⌘Z。
-/// 字符只用来判断这一下是不是撤销，不写进任何属性。没有权限就保持关闭。
+/// 输入监测只计次数：按下、拖动、松开，以及 ⌘Z / ⇧⌘Z / ⌘C / ⌘V。
+/// 字符只用来判断这一下是不是这些组合键，不写进任何属性。没有权限就保持关闭。
+/// 对任意前台应用生效，不绑定应用名或文件格式。
 final class InputWatch {
     var post: ((String, [String: Any]) -> Void)?
     private var enabled = false
@@ -75,24 +76,26 @@ final class InputWatch {
     private var flush: Timer?
     private var retry: Timer?
     private var pollTimer: Timer?
+    private var clipTimer: Timer?
     private var observer: AXObserver?
     private var axPid: pid_t = 0
     private var bundle = ""
     private var appName = ""
+    private var windowTitle = ""
     private var down = 0
     private var drag = 0
     private var up = 0
     private var undo = 0
     private var redo = 0
+    private var copy = 0
+    private var paste = 0
     private var lastInput: TimeInterval = 0
     private var dragging = false
     private var lastPoll: TimeInterval = 0
     private var lastAxPost: TimeInterval = 0
-    private var slideHint = ""
-    private var elementKey = ""
+    private var lastClipCount = NSPasteboard.general.changeCount
     private var reportedInput: Bool?
     private var reportedAX: Bool?
-    private let decks: Set<String> = ["com.microsoft.Powerpoint", "com.microsoft.PowerPoint", "com.apple.iWork.Keynote"]
     private let axNotes = [kAXFocusedUIElementChangedNotification, kAXSelectedChildrenChangedNotification, kAXFocusedWindowChangedNotification, kAXMainWindowChangedNotification]
 
     func sync(_ on: Bool) {
@@ -122,6 +125,9 @@ final class InputWatch {
         if flush == nil {
             flush = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.flushCounts() }
         }
+        if clipTimer == nil {
+            clipTimer = Timer.scheduledTimer(withTimeInterval: 0.8, repeats: true) { [weak self] _ in self?.pollClipboard() }
+        }
         if retry == nil {
             retry = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
                 guard let self, self.enabled else { return }
@@ -136,6 +142,7 @@ final class InputWatch {
         flush?.invalidate(); flush = nil
         retry?.invalidate(); retry = nil
         pollTimer?.invalidate(); pollTimer = nil
+        clipTimer?.invalidate(); clipTimer = nil
         if let tap { CGEvent.tapEnable(tap: tap, enable: false) }
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         self.tap = nil
@@ -143,7 +150,7 @@ final class InputWatch {
         if let monitor { NSEvent.removeMonitor(monitor) }
         self.monitor = nil
         clearAX()
-        down = 0; drag = 0; up = 0; undo = 0; redo = 0
+        down = 0; drag = 0; up = 0; undo = 0; redo = 0; copy = 0; paste = 0
         dragging = false
     }
 
@@ -185,24 +192,28 @@ final class InputWatch {
             let kind = chord(event)
             if kind == 1 { undo += 1; touch() }
             else if kind == 2 { redo += 1; touch() }
+            else if kind == 3 { copy += 1; touch() }
+            else if kind == 4 { paste += 1; touch() }
         default:
             break
         }
     }
 
-    /// 1 = 撤销，2 = 重做。只比较是不是 Z，不保存字符。
+    /// 1 = 撤销，2 = 重做，3 = 复制，4 = 粘贴。只比较组合键，不保存字符。
     private func chord(_ event: CGEvent) -> Int {
         guard event.flags.contains(.maskCommand) else { return 0 }
-        if !isZKey(event) { return 0 }
-        return event.flags.contains(.maskShift) ? 2 : 1
+        let code = event.getIntegerValueField(.keyboardEventKeycode)
+        if code == 6 || isLetter(event, 122, 90) { return event.flags.contains(.maskShift) ? 2 : 1 }
+        if code == 8 || isLetter(event, 99, 67) { return 3 }
+        if code == 9 || isLetter(event, 118, 86) { return 4 }
+        return 0
     }
 
-    private func isZKey(_ event: CGEvent) -> Bool {
-        if event.getIntegerValueField(.keyboardEventKeycode) == 6 { return true }
+    private func isLetter(_ event: CGEvent, _ lower: UniChar, _ upper: UniChar) -> Bool {
         var length = 0
         var buffer = [UniChar](repeating: 0, count: 4)
         event.keyboardGetUnicodeString(maxStringLength: buffer.count, actualStringLength: &length, unicodeString: &buffer)
-        return length == 1 && (buffer[0] == 122 || buffer[0] == 90)
+        return length == 1 && (buffer[0] == lower || buffer[0] == upper)
     }
 
     private func noteNS(_ event: NSEvent) {
@@ -216,10 +227,15 @@ final class InputWatch {
             up += 1; dragging = false; touch(); schedulePoll()
         case .keyDown:
             guard event.modifierFlags.contains(.command) else { return }
-            let z = event.keyCode == 6 || event.charactersIgnoringModifiers?.lowercased() == "z"
-            if !z { return }
-            if event.modifierFlags.contains(.shift) { redo += 1 } else { undo += 1 }
-            touch()
+            let chars = event.charactersIgnoringModifiers?.lowercased() ?? ""
+            if event.keyCode == 6 || chars == "z" {
+                if event.modifierFlags.contains(.shift) { redo += 1 } else { undo += 1 }
+                touch()
+            } else if event.keyCode == 8 || chars == "c" {
+                copy += 1; touch()
+            } else if event.keyCode == 9 || chars == "v" {
+                paste += 1; touch()
+            }
         default:
             break
         }
@@ -230,26 +246,35 @@ final class InputWatch {
         let next = app.bundleIdentifier ?? ""
         if next == bundle { return }
         flushCounts()
+        let previous = bundle
         bundle = next
         appName = app.localizedName ?? ""
+        windowTitle = ""
         retargetAX()
+        if !previous.isEmpty {
+            post?("behavior", [
+                "kind": "switch", "bundle": bundle, "name": appName,
+                "title": windowTitle, "at": Date().timeIntervalSince1970 * 1000,
+            ])
+        }
     }
 
     private func touch() { lastInput = Date().timeIntervalSince1970 }
 
     private func flushCounts() {
-        guard enabled, down + drag + up + undo + redo > 0 else { return }
+        guard enabled, down + drag + up + undo + redo + copy + paste > 0 else { return }
         post?("behavior", [
-            "kind": "counts", "bundle": bundle, "name": appName,
+            "kind": "counts", "bundle": bundle, "name": appName, "title": windowTitle,
             "down": down, "drag": drag, "up": up, "undo": undo, "redo": redo,
+            "copy": copy, "paste": paste,
             "dragging": dragging, "lastInputAt": lastInput * 1000,
             "at": Date().timeIntervalSince1970 * 1000,
         ])
-        down = 0; drag = 0; up = 0; undo = 0; redo = 0
+        down = 0; drag = 0; up = 0; undo = 0; redo = 0; copy = 0; paste = 0
     }
 
     private func schedulePoll() {
-        guard enabled, decks.contains(bundle), AXIsProcessTrusted() else { return }
+        guard enabled, AXIsProcessTrusted() else { return }
         pollTimer?.invalidate()
         pollTimer = Timer.scheduledTimer(withTimeInterval: 0.08, repeats: false) { [weak self] _ in self?.pollUndo() }
     }
@@ -258,12 +283,24 @@ final class InputWatch {
         let now = Date().timeIntervalSince1970
         if now - lastPoll < 0.45 { return }
         lastPoll = now
-        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier else { return }
         guard let title = undoTitle(pid: app.processIdentifier), title.count <= 80 else { return }
-        var body: [String: Any] = ["kind": "gesture", "bundle": bid, "title": title, "at": now * 1000]
-        if let slide = slideNumber(slideHint) { body["slide"] = slide }
-        if !elementKey.isEmpty { body["element"] = elementKey }
-        post?("behavior", body)
+        post?("behavior", ["kind": "gesture", "bundle": bid, "title": title, "at": now * 1000])
+    }
+
+    /// 只在剪贴板变化时上报截断文本。后台会再做脱敏；这里不落盘。
+    private func pollClipboard() {
+        guard enabled else { return }
+        let board = NSPasteboard.general
+        let next = board.changeCount
+        if next == lastClipCount { return }
+        lastClipCount = next
+        guard let text = board.string(forType: .string), !text.isEmpty else { return }
+        post?("behavior", [
+            "kind": "clipboard", "bundle": bundle, "name": appName,
+            "text": String(text.prefix(400)),
+            "at": Date().timeIntervalSince1970 * 1000,
+        ])
     }
 
     private func reportAccess() {
@@ -278,7 +315,7 @@ final class InputWatch {
     private func retargetAX() {
         clearAX()
         guard enabled, AXIsProcessTrusted(), let app = NSWorkspace.shared.frontmostApplication,
-              let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+              app.bundleIdentifier != nil else { return }
         let pid = app.processIdentifier
         var created: AXObserver?
         let err = AXObserverCreate(pid, { _, element, notification, refcon in
@@ -308,20 +345,27 @@ final class InputWatch {
         let now = Date().timeIntervalSince1970
         if now - lastAxPost < 0.3 { return }
         lastAxPost = now
-        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier, decks.contains(bid) else { return }
+        guard let app = NSWorkspace.shared.frontmostApplication, let bid = app.bundleIdentifier else { return }
         let root = AXUIElementCreateApplication(app.processIdentifier)
-        let focused = axElement(root, kAXFocusedUIElementAttribute) ?? element
-        elementKey = elementIdentity(focused)
-        slideHint = findSlideHint(app.processIdentifier) ?? slideHint
-        let doc = axElement(root, kAXFocusedWindowAttribute).map { String(axString($0, kAXTitleAttribute).prefix(160)) } ?? ""
-        var body: [String: Any] = ["kind": "ax", "bundle": bid, "at": now * 1000, "notification": axKind(note)]
-        if let slide = slideNumber(slideHint) {
-            body["slide"] = slide
-            body["slideHint"] = slideHint
-        }
-        if !elementKey.isEmpty { body["element"] = elementKey }
-        if !doc.isEmpty { body["doc"] = doc }
+        let win = axElement(root, kAXFocusedWindowAttribute) ?? axElement(root, kAXMainWindowAttribute)
+        let title = win.map { String(axString($0, kAXTitleAttribute).prefix(160)) } ?? ""
+        if !title.isEmpty { windowTitle = title }
+        var body: [String: Any] = [
+            "kind": "ax", "bundle": bid, "name": app.localizedName ?? "",
+            "at": now * 1000, "notification": axKind(note),
+        ]
+        if !title.isEmpty { body["title"] = title; body["doc"] = title }
+        let path = documentPath(win)
+        if !path.isEmpty { body["path"] = path }
         post?("behavior", body)
+    }
+
+    private func documentPath(_ window: AXUIElement?) -> String {
+        guard let window else { return "" }
+        let raw = axString(window, kAXDocumentAttribute)
+        if raw.hasPrefix("file://"), let url = URL(string: raw) { return url.path }
+        if raw.hasPrefix("/") { return raw }
+        return ""
     }
 
     private func axKind(_ note: String) -> String {
@@ -339,11 +383,7 @@ private func axRaw(_ element: AXUIElement, _ key: String) -> CFTypeRef? {
 private func axString(_ element: AXUIElement, _ key: String) -> String { axRaw(element, key) as? String ?? "" }
 private func axElement(_ element: AXUIElement, _ key: String) -> AXUIElement? {
     guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
-    return raw as! AXUIElement
-}
-private func axCFValue(_ element: AXUIElement, _ key: String) -> AXValue? {
-    guard let raw = axRaw(element, key), CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
-    return raw as! AXValue
+    return unsafeBitCast(raw, to: AXUIElement.self)
 }
 private func axChildren(_ element: AXUIElement) -> [AXUIElement] { axRaw(element, kAXChildrenAttribute) as? [AXUIElement] ?? [] }
 
@@ -363,46 +403,6 @@ private func undoTitle(pid: pid_t) -> String? {
     return nil
 }
 
-private func elementIdentity(_ element: AXUIElement) -> String {
-    let role = axString(element, kAXRoleAttribute).replacingOccurrences(of: "AX", with: "").lowercased()
-    guard !role.isEmpty else { return "" }
-    var point = CGPoint.zero
-    var size = CGSize.zero
-    if let pos = axCFValue(element, kAXPositionAttribute), let siz = axCFValue(element, kAXSizeAttribute) {
-        withUnsafeMutablePointer(to: &point) { _ = AXValueGetValue(pos, .cgPoint, UnsafeMutableRawPointer($0)) }
-        withUnsafeMutablePointer(to: &size) { _ = AXValueGetValue(siz, .cgSize, UnsafeMutableRawPointer($0)) }
-    }
-    return "\(role)@\(Int(point.x / 24)):\(Int(point.y / 24)):\(Int(size.width / 24))"
-}
-
-private func findSlideHint(_ pid: pid_t) -> String? {
-    let app = AXUIElementCreateApplication(pid)
-    guard let win = axElement(app, kAXFocusedWindowAttribute) ?? axElement(app, kAXMainWindowAttribute) else { return nil }
-    var queue = [win]
-    var seen = 0
-    while !queue.isEmpty && seen < 40 {
-        let el = queue.removeFirst()
-        seen += 1
-        if let hint = wholeSlideHint(axString(el, kAXTitleAttribute)) { return hint }
-        if seen < 12 { queue.append(contentsOf: axChildren(el).prefix(8)) }
-    }
-    return nil
-}
-
-private func wholeSlideHint(_ text: String) -> String? {
-    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-    guard !trimmed.isEmpty, trimmed.count <= 40 else { return nil }
-    guard let re = try? NSRegularExpression(pattern: "^(?:幻灯片|Slide)\\s*\\d+(?:\\s*(?:/|of|／)\\s*\\d+)?$|^\\d+\\s*(?:/|of|／)\\s*\\d+$", options: [.caseInsensitive]) else { return nil }
-    let range = NSRange(trimmed.startIndex..., in: trimmed)
-    return re.firstMatch(in: trimmed, options: [], range: range) == nil ? nil : trimmed
-}
-
-private func slideNumber(_ hint: String) -> Int? {
-    guard let re = try? NSRegularExpression(pattern: "\\d+"),
-          let match = re.firstMatch(in: hint, range: NSRange(hint.startIndex..., in: hint)),
-          let range = Range(match.range, in: hint) else { return nil }
-    return Int(hint[range])
-}
 
 final class PetPanel: NSPanel {
     override var canBecomeKey: Bool { true }
@@ -649,6 +649,28 @@ func axElements(_ root: AXUIElement) -> [AXUIElement] {
     }
     walk(root, 0); return out
 }
+if CommandLine.arguments.count >= 2 && CommandLine.arguments[1] == "--document" {
+    func output(_ obj: [String: Any]) { let d = try! JSONSerialization.data(withJSONObject: obj); FileHandle.standardOutput.write(d) }
+    guard AXIsProcessTrusted() else { output(["path": ""]); exit(0) }
+    guard let app = NSWorkspace.shared.frontmostApplication else { output(["path": ""]); exit(0) }
+    let root = AXUIElementCreateApplication(app.processIdentifier)
+    var value: CFTypeRef?
+    let win: AXUIElement? = {
+        guard AXUIElementCopyAttributeValue(root, kAXFocusedWindowAttribute as CFString, &value) == .success, let raw = value, CFGetTypeID(raw) == AXUIElementGetTypeID() else { return nil }
+        return unsafeBitCast(raw, to: AXUIElement.self)
+    }()
+    var path = ""
+    if let win {
+        var doc: CFTypeRef?
+        if AXUIElementCopyAttributeValue(win, kAXDocumentAttribute as CFString, &doc) == .success, let text = doc as? String {
+            if text.hasPrefix("file://"), let url = URL(string: text) { path = url.path }
+            else if text.hasPrefix("/") { path = text }
+        }
+    }
+    output(["path": path, "bundle": app.bundleIdentifier ?? "", "title": app.localizedName ?? ""])
+    exit(0)
+}
+
 if CommandLine.arguments.count >= 3 && ["--inspect", "--execute"].contains(CommandLine.arguments[1]) {
     func output(_ obj: [String: Any]) { let d = try! JSONSerialization.data(withJSONObject: obj); FileHandle.standardOutput.write(d) }
     guard AXIsProcessTrusted() else { output(["error": "需要在系统设置中授予 Shiyi 辅助功能权限"]); exit(1) }

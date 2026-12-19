@@ -18,7 +18,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>LSUIElement</key><true/>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>NSAppTransportSecurity</key><dict><key>NSAllowsLocalNetworking</key><true/></dict>
-  <key>NSAppleEventsUsageDescription</key><string>拾遗只在你同意代改幻灯片之后，才会让 Keynote 或 PowerPoint 打开副本并套用排版。不会自动改原件。</string>
+  <key>NSAppleEventsUsageDescription</key><string>拾遗不会用自动化去改你的原件。文件改动只发生在你确认之后的副本上。</string>
 </dict></plist>
 PLIST
 # 部署目标 macOS 14：窗口截图用 ScreenCaptureKit，不再用 macOS 15 已移除的 CGWindowListCreateImage。

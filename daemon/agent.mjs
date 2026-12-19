@@ -5,7 +5,7 @@ import { join } from 'node:path'
 import { Harness, lastAssistantText } from '../bridge/harness.mjs'
 import { WS, SHADOW, config, state, live, changed, insight } from './store.mjs'
 import { confirmLines } from './signals.mjs'
-import { formatPhrasePrompt } from './behavior-rule.mjs'
+import { demoInduction, evidencePrompt, parseInduction } from './behavior-evidence.mjs'
 import { isDemoMode } from '../bridge/model-config.mjs'
 
 if (!existsSync(join(WS, '.git'))) execFileSync('git', ['init', '-q'], { cwd: WS })
@@ -97,19 +97,16 @@ export function judgePrompt({ app, kind, title, text = '', recent = '', focus = 
   ].filter(Boolean).join('\n')
 }
 
-/** 模型只负责把已经推断好的规则写成一句问话。演示模式不进这里。 */
-export async function phraseFormat(rule) {
-  const fallback = rule?.sentence || ''
-  if (isDemoMode()) return fallback
+/** 通用证据包交给模型归纳。演示模式不进这里。看不清就忽略。 */
+export async function induceBehavior(evidence) {
+  if (isDemoMode()) return demoInduction(evidence)
   triageSession ??= `shiyi-triage-${Date.now().toString(36)}`
   live.thinking++; changed()
   try {
-    const out = await run('triage', triageSession, formatPhrasePrompt(rule))
-    const line = String(out || '').trim().split('\n')[0].replace(/^["「]|["」]$/g, '').trim()
-    if (line && line.length <= 100 && /[？?]$/.test(line)) return line
-    return fallback
+    const out = await run('triage', triageSession, evidencePrompt(evidence))
+    return parseInduction(out, evidence)
   } catch {
-    return fallback
+    return { decision: 'ignore' }
   } finally { live.thinking--; changed() }
 }
 

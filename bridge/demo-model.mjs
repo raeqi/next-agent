@@ -1,6 +1,7 @@
 // 没有真实模型时的剧本。判断和后台任务都走同一条产品路径，只是回复事先写好。
 import { mkdirSync, writeFileSync, readFileSync, existsSync } from 'node:fs'
 import { join, resolve, relative } from 'node:path'
+import { demoInduction } from '../daemon/behavior-evidence.mjs'
 
 const idPattern = '[A-Za-z0-9_.-]+'
 
@@ -150,9 +151,11 @@ function reviewFile(cwd, prompt) {
 }
 
 function reply(cwd, prompt) {
-  if (prompt.includes('本地已经推断出的排版规则')) {
-    const line = (prompt.match(/可以沿用这句的意思：([^\n]+)/) || [])[1]
-    return (line || '要我按同样的排版改剩下的页吗？').trim()
+  if (prompt.includes('本地行为信号触发后采集的通用证据包')) {
+    const raw = (prompt.match(/证据：(\{[\s\S]*\})\s*$/) || [])[1]
+    let evidence = {}
+    try { evidence = JSON.parse(raw || '{}') } catch { evidence = {} }
+    return JSON.stringify(demoInduction(evidence))
   }
   if (prompt.includes('任务状态.json')) return taskFiles(cwd, prompt)
   if (prompt.includes('看法.md')) return reviewFile(cwd, prompt)
