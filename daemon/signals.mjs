@@ -1,17 +1,17 @@
 // 显式信号：先在新文字里找值得确认的线索，再决定要不要叫模型。
 // 检测器都是纯函数，返回 {type, quote, strength}。
-// 行为信号从行为模块接进来：重复排版走 format。
+// 行为信号从行为模块接进来：跨软件的重复操作走 behavior。
 // 门闩不用改，个人任务和材料上下文以后同样推进 DETECTORS。
 import { charCount } from './page-change.mjs'
 import { FEEDBACK, effect, rowOf } from './feedback.mjs'
-import { detectFormatSignal } from './behavior-pattern.mjs'
+import { detectBehaviorSignal } from './behavior-pattern.mjs'
 
 export const SIGNAL_LABEL = {
   error: '报错',
   mention: '点名',
   deadline: '时间',
   form: '表单',
-  format: '排版',
+  behavior: '行为',
 }
 
 export const SIGNAL_OPPORTUNITY = {
@@ -19,10 +19,10 @@ export const SIGNAL_OPPORTUNITY = {
   mention: 'followup',
   deadline: 'reminder',
   form: 'assist',
-  format: 'format',
+  behavior: 'behavior',
 }
 
-const DETECTORS = [detectErrors, detectMentions, detectDeadlines, detectForms, detectFormatSignal]
+const DETECTORS = [detectErrors, detectMentions, detectDeadlines, detectForms, detectBehaviorSignal]
 
 export function detectSignals(input = {}) {
   const out = []

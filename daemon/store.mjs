@@ -37,7 +37,7 @@ const DEFAULT_CONFIG = {
   judgeBudgetPerHour: 20,
   // 别人这样叫你时，当成在找你。空着也能认 @我 / @me，以及聊天里问「你」的句子
   userAliases: [],
-  // 重复排版：数鼠标和撤销次数。关掉后不申请输入监测，也不读文稿结构
+  // 重复操作：数安全行为事件。关掉后不申请输入监测，也不做行为取证
   behaviorWatch: true,
 }
 
@@ -99,7 +99,7 @@ const EMPTY = {
   judgeCallsAt: [],   // 自动判断时间戳（每小时上限）
   feedback: {},       // bundle → 建议类型 → {shown, accepted, dismissed, ignored, app}
   fallbackAt: {},     // bundle → 上次长文回看的时间戳
-  formatDismissed: {}, // 文稿键 → 日期。今天忽略过的演示文稿不再提代改
+  behaviorDismissed: {}, // 上下文键 → 日期。今天忽略过的窗口或文档不再提
   quiet: { buckets: {}, log: [] }, // 过去一小时没开口的观察；log 有上限
   spokenAt: [],      // 主动开口时间戳（打扰预算）
   lastWrapUp: '', lastMorning: '',

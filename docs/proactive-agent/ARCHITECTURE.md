@@ -20,6 +20,16 @@ main.mjs 将 OCR 按阅读顺序转换为文字，写 context/<bundle>.txt。页
 
 没有单独的聊天承诺台账，也不按某个应用的版式做兑现检测。页面里出现的后续事项和其他帮助机会一样，成为 opportunity 卡片。准备结果调用 reviewContext，写当前 shadow 工作目录下 <id>/看法.md。用户确认后的后台执行进入 tasks，由 executeTask 完成。
 
+## 行为信号：跨软件三层管道
+
+行为信号不绑定应用名或文件格式。native/Shiyi.swift 对任意前台应用统计安全事件：窗口切换、鼠标按下/拖动/松开、⌘Z / ⇧⌘Z、⌘C / ⌘V，以及剪贴板 changeCount。不记录原始按键字符。输入监测和辅助功能都是可选权限；不授权时页面观察照常。
+
+daemon/behavior.mjs 在滚动时间窗里识别三类信号：两个窗口来回切换或连续复制粘贴、同一窗口高频拖拽/点击或同类撤销摩擦、剪贴板短时间多次变化且结构相近。拖动过程中不开口；停手约 3 秒或切到窗口边界后才继续。用户当天忽略过的窗口或文档不再提。
+
+信号成立后才取证，成本从低到高：行为摘要、脱敏后的剪贴板片段、已有 OCR 摘要、AXDocument 本地路径。文本和剪贴板不够时才附带少量关键帧元信息。疑似密钥、密码、token、卡号整段跳过。
+
+证据包交给模型判断是不是重复机械活。看不清或属于正常创作就忽略。可以帮忙时只给一个方案，并按数据形态执行：clipboard_batch 在用户点头后写入剪贴板并可撤回；file_copy_transform 只改 `…-拾遗副本`，再次确认才替换原件并留下 `…-替换前`；guided_plan 只给步骤，不代点。宿主不执行模型给出的任意命令。
+
 ## 委派任务
 
 /action add-task 创建任务并调用 startTask → executeTask。Harness 主模型在工具循环中执行任务，事件回传更新进度。工作目录为 shadow/，任务只应写 <id>/，不是重复写 shadow/<id>/。
@@ -50,7 +60,7 @@ GET /debug/last 会返回原始 OCR。它默认不存在；只有 SHIYI_DEBUG=1 
 
 ## 验证
 
-`npm test` 覆盖模型配置、页面变化的本地过滤与判断限额、无 key 的演示模式、任务执行和本机接口鉴权。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy，并在 macOS 上按 `scripts/start-desktop.sh` 签名后执行 `codesign --verify --deep --strict`。
+`npm test` 覆盖模型配置、页面变化的本地过滤与判断限额、无 key 的演示模式、任务执行、本机接口鉴权，以及跨软件行为信号、剪贴板脱敏和三类安全执行。`node scripts/action-policy-test.mjs` 检查建议按钮策略。`node scripts/actions-test.mjs` 用隔离模拟桥做 8 项操作权限检查，不接触实际应用。这些都不需要 API key。GitHub Actions 在 push 和 pull request 上运行 `npm ci`、`npm test` 和 action-policy，并在 macOS 上按 `scripts/start-desktop.sh` 签名后执行 `codesign --verify --deep --strict`。
 
 真实模型分别验证机会判断、单步规划、工具计算交叉验证和 reviewContext 文件读取；独立 npm 运行时的模型连接与工具交付已验证。完整原生权限、实际填写、外部点击关闭、定时投递桌宠仍待验证。
 
